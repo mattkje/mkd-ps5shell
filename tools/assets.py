@@ -133,10 +133,33 @@ def make(apps):
         print(f'{tid:10} {title[:30]:30} icon {how_icon:8} art {how_art}')
 
 
+def avatar():
+    """The PSN avatar from ur0:user/00/np/myprofile.dat (its URL is stored there) -> avatar.png."""
+    prof = os.path.join(DL, 'myprofile.dat')
+    subprocess.run(['curl', '-sS', '--ftp-method', 'nocwd', '-o', prof, vita_ftp('ur0:/user/00/np/myprofile.dat')])
+    if not os.path.exists(prof):
+        return None
+    data = open(prof, 'rb').read()
+    start = data.find(b'http')
+    if start < 0:
+        return None
+    url = data[start:data.index(b'\0', start)].decode()
+    src = fetch(url.replace('_s.png', '_l.png'), os.path.join(DL, 'avatar_l.png')) or fetch(url, os.path.join(DL, 'avatar_s.png'))
+    if not src:
+        return None
+    out = os.path.join(ROOT, 'avatar.png')
+    paletted(['-i', src, '[0]scale=128:128:flags=lanczos'], out)
+    print('avatar from', url)
+    return out
+
+
 def upload():
     files = [(os.path.join(d, f), f'{REMOTE}/{sub}/{f}') for sub, d in (('icons', ICONS), ('art', ART)) for f in sorted(os.listdir(d))]
     # one connection for everything (vitacompanion's FTP doesn't like many): MKD the folders first
     args = ['curl', '-sS', '--ftp-method', 'nocwd', '-Q', f'*MKD /{REMOTE}', '-Q', f'*MKD /{REMOTE}/icons', '-Q', f'*MKD /{REMOTE}/art']
+    av = os.path.join(ROOT, 'avatar.png')
+    if os.path.exists(av):
+        files.append((av, f'{REMOTE}/avatar.png'))
     for local, remote in files:
         args += ['-T', local, vita_ftp(remote)]
     subprocess.run(args, check=True)
@@ -150,5 +173,6 @@ if __name__ == '__main__':
     sys.path.insert(0, HERE)
     os.makedirs(DL, exist_ok=True)
     make(load_apps())
+    avatar()
     if '--no-upload' not in sys.argv:
         upload()

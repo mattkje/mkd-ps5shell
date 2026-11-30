@@ -135,6 +135,15 @@ def glyph(ops, size=40):
 g = glyph(stock_icons.gear())
 out.append(f'static uint8_t gear_png[{len(g)}] __attribute__((aligned(16))) = {{')
 out.append(','.join(str(b) for b in g) + '};')
+# the Game Library tile: a 3x3 grid of rounded squares on a dark gradient (full icon, 128x128)
+lib_ops = [(stock_icons.ADD, stock_icons.rect(30 + c * 24, 30 + r * 24, 48 + c * 24, 48 + r * 24, 4)) for r in range(3) for c in range(3)]
+lib = stock_icons.draw(lib_ops, (0x3a, 0x40, 0x50), (0x18, 0x1b, 0x24))
+out.append(f'static uint8_t library_png[{len(lib)}] __attribute__((aligned(16))) = {{')
+out.append(','.join(str(b) for b in lib) + '};')
+# a plain person glyph for the profile when there's no avatar picture
+person = glyph([(stock_icons.ADD, stock_icons.circle(64, 46, 22)), (stock_icons.ADD, lambda x, y: y <= 118 and stock_icons.ellipse(64, 118, 44, 46)(x, y))])
+out.append(f'static uint8_t person_png[{len(person)}] __attribute__((aligned(16))) = {{')
+out.append(','.join(str(b) for b in person) + '};')
 out.append('static uint8_t *const mask_png[4] = { ' + ', '.join(f'mask_{n}_png' for n in names) + ' };')
 out.append('static const int mask_png_size[4] = { ' + ', '.join(f'sizeof(mask_{n}_png)' for n in names) + ' };')
 open('src/masks.h', 'w').write('\n'.join(out) + '\n')

@@ -25,6 +25,7 @@
 #include <psp2/power.h>
 #include <psp2/gxm.h>
 #include <psp2/audioout.h>
+#include <psp2/avconfig.h>
 #include <psp2/kernel/processmgr.h>
 #include <taihen.h>
 #include <stdint.h>
@@ -78,7 +79,9 @@ void paf_play_common_se(void *fw, int id, float volume, int flag) __asm__("_ZN3p
 #define SE_START 0x27
 #define SE_OPEN 0x28
 #define SE_CLOSE 0x26
+static int set_sounds;  // (our settings, below)
 static void se(int id) {
+  if (!set_sounds) return;
   void *fw = paf_framework_instance();
   if (fw) paf_play_common_se(fw, id, 1.0f, 0);
 }
@@ -210,14 +213,17 @@ static void *make_text(void *plugin, void *parent, uint32_t id, uint32_t style, 
 #define TAB_GAMES 0
 #define TAB_MEDIA 1
 #include "appdb.h"
+#include "masks.h"
 #define MAX_APPS 96
 typedef struct {
   char id[16]; char title[64]; char icon[72]; char scheme[24]; char np[16];
   int scheme_flag, page, pos, tab;
   int trophy_progress, trophy_got, trophy_total;  // progress -1: no trophies
   uint64_t last_played;                           // RTC tick (microseconds), 0 = never (seen by us)
+  int library;                                    // the "Game Library" tile, not an app
 } app_t;
 static app_t apps[MAX_APPS];
+static int library_index = -1;  // apps[] entry of the Game Library tile
 static int app_count;
 
 typedef struct { int id, no; } page_map;
@@ -372,6 +378,16 @@ static void load_apps(void) {
     for (int i = 0; i < app_count; i++) trophies += apps[i].trophy_progress >= 0;
   }
   load_played();
+  if (app_count < MAX_APPS) {  // the Game Library tile
+    app_t *l = &apps[app_count];
+    sceClibMemset(l, 0, sizeof(*l));
+    sceClibStrncpy(l->id, "LIBRARY", 15);
+    sceClibStrncpy(l->title, "Game Library", 63);
+    l->tab = TAB_GAMES;
+    l->library = 1;
+    l->trophy_progress = -1;
+    library_index = app_count++;
+  }
   for (int i = 0; i < app_count; i++) {  // a few without a usable scheme
     if (!sceClibStrcmp(apps[i].id, "NPXS10015")) sceClibStrncpy(apps[i].scheme, "settings_dlg", 23);
     if (!sceClibStrcmp(apps[i].id, "NPXS10003")) sceClibStrncpy(apps[i].scheme, "http", 23);
@@ -423,7 +439,9 @@ static uint8_t icon_buf[192 * 1024];
 // Rounds an icon in its texture: PAF keeps icons as 128x128 8-bit paletted linear textures
 // (P8_ABGR), so a palette entry the icon doesn't use becomes fully transparent and the pixels
 // outside the rounded corners point at it. Then no corner masks are needed, over any background.
-static int round_texture(void *surface) {
+static int round_texture_r(void *surface, float radius);
+static int round_texture(void *surface) { return round_texture_r(surface, RADIUS); }
+static int round_texture_r(void *surface, float radius) {
   const SceGxmTexture *tex = paf_surface_raw_texture(surface);
   if (!tex) return 0;
   uint32_t fmt = sceGxmTextureGetFormat(tex);
@@ -464,7 +482,7 @@ static int round_texture(void *surface) {
     clear = drop;
   }
   pal[clear] = 0;
-  float r = w * RADIUS;
+  float r = w * radius;
   for (int y = 0; y < (int)r + 1 && y < h / 2; y++)
     for (int x = 0; x < (int)r + 1 && x < w / 2; x++) {
       float dx = r - x - 0.5f, dy = r - y - 0.5f;
@@ -479,6 +497,15 @@ static int round_texture(void *surface) {
 // made by tools/assets.py on the PC) before the shell's icon.
 #define ASSET_DIR "ux0:data/mkd-ps5shell"
 static int load_icon(void *tile, const app_t *a, int *rounded) {
+  if (a->library) {
+    int err = 0;
+    void *surface = load_surface(library_png, sizeof(library_png), &err);
+    if (!surface) return err ? err : -2;
+    *rounded = round_texture(surface);
+    set_texture(tile, surface);
+    paf_surface_release(surface);
+    return 0;
+  }
   char own[64];
   sceClibSnprintf(own, sizeof(own), ASSET_DIR "/icons/%s.png", a->id);
   SceUID fd = sceIoOpen(own, SCE_O_RDONLY, 0);
@@ -500,6 +527,8 @@ static int load_icon(void *tile, const app_t *a, int *rounded) {
 #define TAB_GAMES_X 78.0f         // top bar tabs: centres and width (labels are centred in them)
 #define TAB_MEDIA_X 176.0f
 #define TAB_W 92.0f
+#define AVATAR_X 692.0f           // top bar: profile picture left of the gear
+#define AVATAR_S 28.0f
 #define GEAR_X 732.0f             // top bar: settings gear left of the battery
 #define GEAR_Y 15.0f
 #define GEAR_S 24.0f
@@ -536,7 +565,8 @@ static int art_shown;
 static int frames;
 static void *tiles[MAX_APPS];
 static void *label_text, *title_text, *clock_text, *battery_text, *play_text, *more_text, *meta_text;
-static void *card_head, *card_pct, *card_count, *gear_widget;
+static void *card_head, *card_pct, *card_count, *gear_widget, *avatar_widget;
+static char online_id[20];
 
 static void *tab_text[2];
 static uint8_t icon_state[MAX_APPS];  // 0 not loaded, 1 loaded, 2 failed (no icon)
@@ -547,9 +577,22 @@ static int built;
 static int tab, tab_list[MAX_APPS], tab_len, tab_selected[2], tab_first[2];
 static int selected, first_visible;
 
+// Games: the most recently played first (then the rest in bubble order), the first ROW_GAMES of
+// them, then the Game Library tile. The library itself shows every game in a grid. Media: all.
+#define ROW_GAMES 11
+static int library_mode;
+
 static void fill_tab(void) {
   tab_len = 0;
-  for (int i = 0; i < app_count; i++) if (apps[i].tab == tab) tab_list[tab_len++] = i;
+  for (int i = 0; i < app_count; i++) if (apps[i].tab == tab && !apps[i].library) tab_list[tab_len++] = i;
+  if (tab != TAB_GAMES) return;
+  for (int i = 1; i < tab_len; i++)  // stable: by last played, newest first
+    for (int j = i; j > 0 && apps[tab_list[j]].last_played > apps[tab_list[j - 1]].last_played; j--) {
+      int t = tab_list[j]; tab_list[j] = tab_list[j - 1]; tab_list[j - 1] = t;
+    }
+  if (library_mode) return;
+  if (tab_len > ROW_GAMES) tab_len = ROW_GAMES;
+  if (library_index >= 0) tab_list[tab_len++] = library_index;
 }
 
 // Animation: each tile (and the frame) eases from where it is toward where it should be.
@@ -559,7 +602,21 @@ static box cur[MAX_APPS], target[MAX_APPS], frame_cur, frame_target;
 static int placed[MAX_APPS];
 
 // Where row position k goes (apps of the other tab are parked off screen).
+#define GRID_COLS 7
+#define GRID_TILE 104.0f
+#define GRID_GAP 18.0f
+#define GRID_LEFT 38.0f
+#define GRID_TOP 74.0f
+static int grid_first_row;
 static box tile_target(int k) {
+  if (library_mode) {  // two rows of the grid on screen; the selected tile a bit bigger
+    int row = k / GRID_COLS, col = k % GRID_COLS;
+    float s = k == selected ? GRID_TILE + 12 : GRID_TILE;
+    float cx = GRID_LEFT + col * (GRID_TILE + GRID_GAP) + GRID_TILE / 2;
+    float cy = GRID_TOP + (row - grid_first_row) * (GRID_TILE + GRID_GAP + 26) + GRID_TILE / 2;
+    box b = { SX(cx), SY(cy), s };
+    return b;
+  }
   float left = ROW_LEFT + (k - first_visible) * (TILE + GAP) + (k > selected ? TILE_SEL - TILE : 0.0f);
   float s = k == selected ? TILE_SEL : TILE;
   box b = { SX(left + s / 2.0f), SY(ROW_TOP + s / 2.0f), s };  // tops line up
@@ -589,17 +646,26 @@ static void show_selection(void) {
   const app_t *a = &apps[tab_list[selected]];
   if (label_text) set_text(label_text, a->title);
   if (title_text) set_text(title_text, a->title);
-  if (play_text) set_text(play_text, is_running(a) ? "Resume" : tab == TAB_GAMES ? "Play" : "Open");
+  if (play_text) set_text(play_text, a->library ? "Open" : is_running(a) ? "Resume" : tab == TAB_GAMES ? "Play" : "Open");
   update_hub(a);
   // the name sits under the selected tile
   float left = ROW_LEFT + (selected - first_visible) * (TILE + GAP);
-  if (label_text) set_pos(label_text, SX(left + 110.0f), SY(ROW_TOP + TILE_SEL + 18.0f));
+  if (library_mode) {
+    box b = tile_target(selected);
+    if (label_text) set_pos(label_text, b.x - (GRID_TILE + 12) / 2 + 110.0f - 20.0f, b.y - b.s / 2 - 16.0f);
+  } else if (label_text) set_pos(label_text, SX(left + 110.0f), SY(ROW_TOP + TILE_SEL + 18.0f));
 }
 
 static void retarget(void) {
   if (!tab_len) return;
-  if (selected < first_visible) first_visible = selected;
-  if (selected > first_visible + FIRST_SLOTS) first_visible = selected - FIRST_SLOTS;
+  if (library_mode) {
+    int row = selected / GRID_COLS;
+    if (row < grid_first_row) grid_first_row = row;
+    if (row > grid_first_row + 1) grid_first_row = row - 1;
+    first_visible = grid_first_row * GRID_COLS;  // (icons load around here)
+  }
+  if (!library_mode && selected < first_visible) first_visible = selected;
+  if (!library_mode && selected > first_visible + FIRST_SLOTS) first_visible = selected - FIRST_SLOTS;
   for (int i = 0; i < app_count; i++) { target[i].x = -2000.0f; target[i].y = 0; target[i].s = TILE; }
   for (int k = 0; k < tab_len; k++) target[tab_list[k]] = tile_target(k);
   frame_target = target[tab_list[selected]];
@@ -616,7 +682,6 @@ static int on_screen(box b) { return b.x + b.s / 2.0f > -560.0f && b.x - b.s / 2
 
 // Rounded corners: four corner masks per visible box, tinted to the colour behind it (PAF planes
 // can't round themselves). Masks are reassigned every frame to whichever boxes are on screen.
-#include "masks.h"
 #define MASK_SLOTS 20
 #define MASK_ALL MASK_SLOTS
 static void *mask_surface[4];
@@ -693,7 +758,7 @@ static rrect play_rr, more_rr, card_rr, bar_rr, fill_rr, mark_rr[2];
 #define FOCUS_ROW 0
 #define FOCUS_BUTTONS 1
 #define FOCUS_TOP 2       // the top bar: Games, Media, Settings
-static int top_sel;       // 0 Games, 1 Media, 2 Settings
+static int top_sel;       // 0 Games, 1 Media, 2 Profile, 3 Settings
 static rrect top_hl;      // highlight behind the focused top bar item
 static int focus, button_sel;  // button_sel: 0 Play, 1 "..."
 
@@ -716,9 +781,19 @@ static void played_text(const app_t *a, char *s, int size) {
 // The game hub under the title: when it was last played, and a trophy card like the PS5's.
 static void update_hub(const app_t *a) {
   char s[64];
-  played_text(a, s, sizeof(s));
+  // the library grid has no hub; the Game Library tile says how many games there are
+  int hub = !library_mode;
+  void *hub_w[4] = { title_text, meta_text, play_text, more_text };
+  for (int i = 0; i < 4; i++) text_alpha(hub_w[i], hub);
+  rr_alpha(&play_rr, hub); rr_alpha(&more_rr, hub && !a->library);
+  text_alpha(more_text, hub && !a->library);
+  if (a->library) {
+    int games = 0;
+    for (int i = 0; i < app_count; i++) games += apps[i].tab == TAB_GAMES && !apps[i].library;
+    sceClibSnprintf(s, sizeof(s), "%d games", games);
+  } else played_text(a, s, sizeof(s));
   if (meta_text) set_text(meta_text, s);
-  int has = a->trophy_progress >= 0 && a->trophy_total > 0;
+  int has = hub && a->trophy_progress >= 0 && a->trophy_total > 0;
   rr_alpha(&card_rr, has); rr_alpha(&bar_rr, has);
   text_alpha(card_head, has); text_alpha(card_pct, has); text_alpha(card_count, has);
   if (!has) { rr_alpha(&fill_rr, 0); return; }
@@ -768,7 +843,7 @@ static void style_buttons(void) {
   if (play_text) { if (play_on) set_color(play_text, 0.05f, 0.06f, 0.10f, 1); else set_color(play_text, 1, 1, 1, 1); }
   if (more_text) { if (more_on) set_color(more_text, 0.05f, 0.06f, 0.10f, 1); else set_color(more_text, 1, 1, 1, 1); }
   // the top bar: a soft pill behind the focused item
-  static const float top_x[3] = { TAB_GAMES_X, TAB_MEDIA_X, GEAR_X + GEAR_S / 2 }, top_w[3] = { TAB_W, TAB_W, 40 };
+  static const float top_x[4] = { TAB_GAMES_X, TAB_MEDIA_X, AVATAR_X + AVATAR_S / 2, GEAR_X + GEAR_S / 2 }, top_w[4] = { TAB_W, TAB_W, 40, 40 };
   if (focus == FOCUS_TOP) {
     rr_alpha(&top_hl, 1);
     rr_place(&top_hl, SX(top_x[top_sel]), SY(31), top_w[top_sel], 34, 17);
@@ -854,9 +929,27 @@ static void move_to(int k) {
   se(SE_MOVE);
 }
 
+// Game Library: the same tiles, laid out as a grid of every game (sorted like the row).
+static void set_library(int on) {
+  if (on == library_mode) return;
+  se(on ? SE_OPEN : SE_CLOSE);
+  library_mode = on;
+  grid_first_row = 0;
+  fill_tab();
+  selected = 0;
+  if (!on) for (int k = 0; k < tab_len; k++) if (apps[tab_list[k]].library) selected = k;  // back on the tile
+  first_visible = selected > FIRST_SLOTS ? selected - FIRST_SLOTS : 0;
+  retarget();
+  for (int i = 0; i < app_count; i++) placed[i] = 0;
+  show_selection();
+  focus = FOCUS_ROW;
+  style_buttons();
+}
+
 static void switch_tab(int t) {
   if (t == tab || t < 0 || t > 1) return;
   se(SE_MOVE);
+  if (library_mode) { library_mode = 0; grid_first_row = 0; }
   tab_selected[tab] = selected; tab_first[tab] = first_visible;
   tab = t;
   selected = tab_selected[tab]; first_visible = tab_first[tab];
@@ -897,8 +990,10 @@ static int livearea_pages, impose_pages;
 
 static int ignore_next_ps;
 static void drop_art(void);
+static void set_library(int on);
 static void launch_selected(void) {
   if (!tab_len) return;
+  if (apps[tab_list[selected]].library) { set_library(1); return; }
   ignore_next_ps = 1;  // the PS press that brings you back from the app isn't for the quick menu
   drop_art();          // the app's LiveArea may need LiveArea's pool, which the art borrows
   const app_t *a = &apps[tab_list[selected]];
@@ -913,146 +1008,351 @@ static void launch_selected(void) {
   } else r = sceAppMgrLaunchAppByUri(0x20000, uri);  // 0x20000: start it directly, no LiveArea first
   if (r >= 0) se(SE_START);
   SceRtcTick now;
-  if (r >= 0 && sceRtcGetCurrentTick(&now) >= 0) { apps[tab_list[selected]].last_played = now.tick; save_played(); show_selection(); }
+  if (r >= 0 && sceRtcGetCurrentTick(&now) >= 0) {
+    int i = tab_list[selected];
+    apps[i].last_played = now.tick;
+    save_played();
+    if (tab == TAB_GAMES) {  // it moves to the front of the row
+      if (library_mode) set_library(0);
+      fill_tab();
+      for (int k = 0; k < tab_len; k++) if (tab_list[k] == i) selected = k;
+      retarget();
+    }
+    show_selection();
+  }
   log_line("launch %s (%s): 0x%08X\n", a->id, uri, r);
 }
 
-// ---------- quick menu ----------
-// PS4's Quick Menu content in PS5 style: the home screen dims, a dark rounded card in the middle,
-// the focused entry on a white rounded highlight with dark text. Opened with the PS button (the
-// shell sees it as SCE_CTRL_PSBUTTON). Gives back what the hidden LiveArea / status bar offered.
-#define QM_ITEMS 5
-// Quick Menu (PS button) and the selected app's options ("..." / Triangle) share one card.
+// ---------- the panel (PS button / "..." / Triangle) ----------
+// PS4-style: a full-height, see-through panel on the left with category headings; it scrolls when
+// the entries don't fit. Opened with the PS button (Quick Menu) or "..." / Triangle (the selected
+// app's options). Sliders change with left / right.
 #define MENU_QUICK 0
 #define MENU_OPTIONS 1
 #define MENU_INFO 2
-static const char *const quick_title[QM_ITEMS] = { "Close Application", "Settings", "Enter Rest Mode", "Turn Off PS Vita", "Restart PS Vita" };
-static const char *const quick_desc[QM_ITEMS] = {
-  "Close the game or app running in the background.",
-  "System settings, network, accounts and more.",
-  "Low power, screen off. Press the power button to wake up.",
-  "Close all applications and turn off the system.",
-  "Close all applications and restart the system.",
-};
-static char qm_text[QM_ITEMS][2][96];
-static int qm_kind, qm_count;
-#define QM_W 560.0f
-#define QM_H 384.0f
-#define QM_LEFT ((960.0f - QM_W) / 2)
-#define QM_TOP ((544.0f - QM_H) / 2)
-#define QM_ROW 58.0f
-#define QM_FIRST (QM_TOP + 84.0f)   // top of the first entry
-#define QM_CARD 0.10f, 0.10f, 0.13f
-#define QM_DIM 0.45f                // how dark the home screen gets behind the card
-static void *qm_dim, *qm_heading, *qm_item[QM_ITEMS], *qm_info[QM_ITEMS];
-static rrect qm_card, qm_hl;
-static int qm_open, qm_sel;
+#define MENU_ACTIVITY 3
+#define PANEL_W 390.0f
+#define PANEL_TOP 74.0f      // first row
+#define PANEL_BOTTOM 534.0f
+#define PANEL_ITEM 46.0f     // an entry
+#define PANEL_HEAD 30.0f     // a category heading
+#define PANEL_LINE 36.0f     // an information line
+#define PANEL_SLOTS 14       // rows on screen at most
+#define PANEL_DIM 0.40f
 
-static void qm_alpha(void *w, int on) { if (w) paf_widget_set_show_alpha(w, on ? 1.0f : 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
+enum { ROW_HEAD, ROW_ITEM, ROW_LINE };
+enum { ACT_NONE, ACT_ACTIVITY, ACT_MUSIC, ACT_MUSIC_VOL, ACT_SYS_VOL, ACT_BRIGHT, ACT_SOUNDS, ACT_CLOSE, ACT_SETTINGS,
+       ACT_REST, ACT_OFF, ACT_RESTART, ACT_PLAY, ACT_INFO };
+typedef struct { int kind, action; char label[72]; char value[24]; } prow;
+#define MAX_PROWS 40
+static prow prows[MAX_PROWS];
+static int nprows, psel, pscroll, qm_kind, qm_open;
+static void *pn_dim, *pn_bg, *pn_heading, *pn_label[PANEL_SLOTS], *pn_value[PANEL_SLOTS];
+static rrect pn_hl;
 
-static void qm_place_highlight(void) {
-  if (qm_kind == MENU_INFO) {  // nothing to choose: plain lines
-    for (int i = 0; i < QM_ITEMS; i++) {
-      if (qm_item[i]) set_color(qm_item[i], 1, 1, 1, 1);
-      if (qm_info[i]) set_color(qm_info[i], 0.62f, 0.62f, 0.66f, 1);
-    }
-    return;
+// Settings of our own (ux0:data/mkd-ps5shell/settings.txt): music on/off and volume, UI sounds.
+#define SETTINGS_FILE "ux0:data/mkd-ps5shell/settings.txt"
+static int set_music = 1, set_music_vol = 35, set_sounds = 1, set_bright = 60;
+static void load_settings(void) {
+  char buf[256];
+  SceUID fd = sceIoOpen(SETTINGS_FILE, SCE_O_RDONLY, 0);
+  if (fd < 0) return;
+  int n = sceIoRead(fd, buf, sizeof(buf) - 1);
+  sceIoClose(fd);
+  if (n <= 0) return;
+  buf[n] = 0;
+  for (char *p = buf; *p; ) {
+    char key[16] = { 0 };
+    int k = 0, v = 0;
+    while (*p && *p != ' ' && *p != '\n' && k < 15) key[k++] = *p++;
+    while (*p == ' ') p++;
+    while (*p >= '0' && *p <= '9') v = v * 10 + (*p++ - '0');
+    while (*p && *p != '\n') p++;
+    if (*p) p++;
+    if (!sceClibStrcmp(key, "music")) set_music = v;
+    else if (!sceClibStrcmp(key, "musicvol")) set_music_vol = v;
+    else if (!sceClibStrcmp(key, "sounds")) set_sounds = v;
+    else if (!sceClibStrcmp(key, "bright")) set_bright = v;
   }
-  float top = QM_FIRST + qm_sel * QM_ROW;
-  rr_place(&qm_hl, SX(QM_LEFT + QM_W / 2), SY(top + (QM_ROW - 6) / 2), QM_W - 32, QM_ROW - 6, 12);
-  for (int i = 0; i < QM_ITEMS; i++) {  // focused: dark text on white; others: white and grey
-    if (qm_item[i]) { if (i == qm_sel) set_color(qm_item[i], 0.07f, 0.07f, 0.09f, 1); else set_color(qm_item[i], 1, 1, 1, 1); }
-    if (qm_info[i]) { if (i == qm_sel) set_color(qm_info[i], 0.3f, 0.3f, 0.34f, 1); else set_color(qm_info[i], 0.62f, 0.62f, 0.66f, 1); }
-  }
+}
+static void save_settings(void) {
+  char buf[128];
+  int n = sceClibSnprintf(buf, sizeof(buf), "music %d\nmusicvol %d\nsounds %d\nbright %d\n", set_music, set_music_vol, set_sounds, set_bright);
+  sceIoMkdir("ux0:data/mkd-ps5shell", 0777);
+  SceUID fd = sceIoOpen(SETTINGS_FILE, SCE_O_WRONLY | SCE_O_CREAT | SCE_O_TRUNC, 0666);
+  if (fd < 0) return;
+  sceIoWrite(fd, buf, n);
+  sceIoClose(fd);
 }
 
-static void qm_show(int on) {
-  if (on != qm_open) se(on ? SE_OPEN : SE_CLOSE);
-  qm_open = on;
-  qm_alpha(qm_dim, on); qm_alpha(qm_heading, on);
-  rr_alpha(&qm_card, on); rr_alpha(&qm_hl, on && qm_kind != MENU_INFO);
-  for (int i = 0; i < QM_ITEMS; i++) { qm_alpha(qm_item[i], on && i < qm_count); qm_alpha(qm_info[i], on && i < qm_count); }
-  if (on) qm_place_highlight();
-}
-
-static void qm_build(void *plugin, void *scene) {
-  qm_dim = make_plane(plugin, scene, MKD_ID(0x2F));
-  if (qm_dim) { set_size(qm_dim, 960, 544); set_pos(qm_dim, 0, 0); set_color(qm_dim, 0, 0, 0, QM_DIM); }
-  rr_make(&qm_card, plugin, scene, 4, QM_CARD, 0.80f);  // see-through (no blur exists for widgets)
-  rr_place(&qm_card, SX(QM_LEFT + QM_W / 2), SY(QM_TOP + QM_H / 2), QM_W, QM_H, 22);
-  rr_make(&qm_hl, plugin, scene, 5, 1, 1, 1, 1);
-  qm_heading = make_text(plugin, scene, MKD_ID(0x33), TEXT_TITLE, QM_LEFT + 14, QM_TOP + 22, 400, 44);
-  for (int i = 0; i < QM_ITEMS; i++) {
-    float top = QM_FIRST + i * QM_ROW;
-    qm_item[i] = make_text(plugin, scene, MKD_ID(0x34 + i), TEXT_BODY, QM_LEFT + 18, top + 4, QM_W - 50, 32);
-    qm_info[i] = make_text(plugin, scene, MKD_ID(0x3C + i), TEXT_SMALL, QM_LEFT + 18, top + 33, QM_W - 50, 28);
-  }
-  qm_show(0);
-}
-
-static void qm_set(int i, const char *title, const char *desc) {
-  sceClibStrncpy(qm_text[i][0], title, 95);
-  sceClibStrncpy(qm_text[i][1], desc, 95);
-  if (qm_item[i]) set_text(qm_item[i], qm_text[i][0]);
-  if (qm_info[i]) set_text(qm_info[i], qm_text[i][1]);
-}
-
-// Fills the card for one kind of menu and opens it.
-static void qm_open_kind(int kind) {
-  qm_kind = kind;
-  qm_sel = 0;
-  const app_t *a = tab_len ? &apps[tab_list[selected]] : 0;
-  if (kind == MENU_QUICK) {
-    if (qm_heading) set_text(qm_heading, "Quick Menu");
-    for (int i = 0; i < QM_ITEMS; i++) qm_set(i, quick_title[i], quick_desc[i]);
-    qm_count = QM_ITEMS;
-  } else if (kind == MENU_OPTIONS && a) {
-    if (qm_heading) set_text(qm_heading, a->title);
-    qm_set(0, tab == TAB_GAMES ? "Play" : "Open", "Start it now.");
-    qm_set(1, "Information", "Title ID, trophies and when it was last played.");
-    qm_set(2, "Close Application", "Close the game or app running in the background.");
-    qm_count = 3;
-  } else if (kind == MENU_INFO && a) {
-    char s[96];
-    if (qm_heading) set_text(qm_heading, a->title);
-    sceClibSnprintf(s, sizeof(s), "%s  (%s)", a->id, a->tab == TAB_GAMES ? "Games" : "Media");
-    qm_set(0, "Title ID", s);
-    if (a->trophy_progress >= 0) sceClibSnprintf(s, sizeof(s), "%d%%: %d of %d earned", a->trophy_progress, a->trophy_got, a->trophy_total);
-    else sceClibSnprintf(s, sizeof(s), "No trophies");
-    qm_set(1, "Trophies", s);
-    played_text(a, s, sizeof(s));
-    qm_set(2, "Activity", s);
-    qm_count = 3;
-  }
-  qm_show(1);
-}
-
-static void launch_selected(void);
 static int open_settings(void) {
   int r = sceAppMgrLaunchAppByUri(0x20000, "settings_dlg:");
   if (r >= 0) { se(SE_START); drop_art(); ignore_next_ps = 1; }
   log_line("settings: 0x%08X\n", r);
   return r;
 }
-static void qm_choose(void) {
-  int r = 0;
-  if (qm_kind == MENU_INFO) { qm_show(0); return; }
-  if (qm_kind == MENU_OPTIONS) {
-    if (qm_sel == 1) { qm_open_kind(MENU_INFO); return; }
-    qm_show(0);
-    if (qm_sel == 0) launch_selected();
-    else { r = sceAppMgrDestroyOtherApp(); log_line("options: close application -> 0x%08X\n", r); }
-    return;
+
+static void prow_add(int kind, int action, const char *label, const char *value) {
+  if (nprows >= MAX_PROWS) return;
+  prow *r = &prows[nprows++];
+  r->kind = kind; r->action = action;
+  sceClibStrncpy(r->label, label, sizeof(r->label) - 1); r->label[sizeof(r->label) - 1] = 0;
+  sceClibStrncpy(r->value, value ? value : "", sizeof(r->value) - 1); r->value[sizeof(r->value) - 1] = 0;
+}
+
+static float prow_h(const prow *r) { return r->kind == ROW_HEAD ? PANEL_HEAD : r->kind == ROW_LINE ? PANEL_LINE : PANEL_ITEM; }
+static int prow_pickable(int i) { return i >= 0 && i < nprows && prows[i].kind == ROW_ITEM; }
+
+// Values shown on the right of slider / switch entries.
+static void prow_values(void) {
+  int sys = 0;
+  sceAVConfigGetSystemVol(&sys);
+  for (int i = 0; i < nprows; i++) {
+    prow *r = &prows[i];
+    switch (r->action) {
+    case ACT_MUSIC: sceClibSnprintf(r->value, sizeof(r->value), set_music ? "On" : "Off"); break;
+    case ACT_MUSIC_VOL: sceClibSnprintf(r->value, sizeof(r->value), "%d%%", set_music_vol); break;
+    case ACT_SYS_VOL: sceClibSnprintf(r->value, sizeof(r->value), "%d / 30", sys); break;
+    case ACT_BRIGHT: sceClibSnprintf(r->value, sizeof(r->value), "%d%%", set_bright); break;
+    case ACT_SOUNDS: sceClibSnprintf(r->value, sizeof(r->value), set_sounds ? "On" : "Off"); break;
+    }
+  }
+}
+
+// Draws the rows from pscroll down, as many as fit; the focused entry on a white highlight.
+static void panel_draw(void) {
+  if (prow_pickable(psel)) {  // keep the focused entry on screen
+    if (psel < pscroll) pscroll = psel;
+    for (;;) {
+      float y = PANEL_TOP;
+      for (int i = pscroll; i <= psel; i++) y += prow_h(&prows[i]);
+      if (y <= PANEL_BOTTOM || pscroll >= psel) break;
+      pscroll++;
+    }
+    while (pscroll > 0 && prows[pscroll - 1].kind == ROW_HEAD && pscroll - 1 <= psel) { pscroll--; break; }  // keep the heading
+  }
+  float y = PANEL_TOP;
+  int slot = 0, hl = 0;
+  for (int i = pscroll; i < nprows && slot < PANEL_SLOTS; i++) {
+    const prow *r = &prows[i];
+    float h = prow_h(r);
+    if (y + h > PANEL_BOTTOM + 2) break;
+    void *l = pn_label[slot], *v = pn_value[slot];
+    if (l) {
+      set_text(l, r->label);
+      set_pos(l, SX(8 + (PANEL_W - 40) / 2), SY(y + h / 2));
+      int focused = i == psel && qm_kind != MENU_INFO && qm_kind != MENU_ACTIVITY;
+      if (r->kind == ROW_HEAD) set_color(l, 0.55f, 0.58f, 0.66f, 1);
+      else if (focused) set_color(l, 0.06f, 0.07f, 0.10f, 1);
+      else if (r->kind == ROW_LINE) set_color(l, 0.85f, 0.86f, 0.9f, 1);
+      else set_color(l, 1, 1, 1, 1);
+      paf_widget_set_show_alpha(l, 1.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+      if (focused) { rr_place(&pn_hl, SX(PANEL_W / 2), SY(y + h / 2), PANEL_W - 24, h - 6, 12); hl = 1; }
+    }
+    if (v) {
+      set_text(v, r->value);
+      set_pos(v, SX(PANEL_W - 120 + 50), SY(y + h / 2));
+      if (i == psel && qm_kind != MENU_INFO && qm_kind != MENU_ACTIVITY) set_color(v, 0.25f, 0.27f, 0.32f, 1); else set_color(v, 0.7f, 0.72f, 0.78f, 1);
+      paf_widget_set_show_alpha(v, r->value[0] ? 1.0f : 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+    }
+    slot++;
+    y += h;
+  }
+  for (; slot < PANEL_SLOTS; slot++) {
+    if (pn_label[slot]) paf_widget_set_show_alpha(pn_label[slot], 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+    if (pn_value[slot]) paf_widget_set_show_alpha(pn_value[slot], 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+  }
+  rr_alpha(&pn_hl, hl);
+}
+
+static void qm_show(int on) {
+  if (on != qm_open) se(on ? SE_OPEN : SE_CLOSE);
+  qm_open = on;
+  void *all[3] = { pn_dim, pn_bg, pn_heading };
+  for (int i = 0; i < 3; i++) if (all[i]) paf_widget_set_show_alpha(all[i], on ? 1.0f : 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+  if (on) panel_draw();
+  else {
+    rr_alpha(&pn_hl, 0);
+    for (int i = 0; i < PANEL_SLOTS; i++) {
+      if (pn_label[i]) paf_widget_set_show_alpha(pn_label[i], 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+      if (pn_value[i]) paf_widget_set_show_alpha(pn_value[i], 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+    }
+  }
+}
+
+static void qm_build(void *plugin, void *scene) {
+  pn_dim = make_plane(plugin, scene, MKD_ID(0x2F));
+  if (pn_dim) { set_size(pn_dim, 960, 544); set_pos(pn_dim, 0, 0); set_color(pn_dim, 0, 0, 0, PANEL_DIM); }
+  pn_bg = make_plane(plugin, scene, MKD_ID(0x30));
+  if (pn_bg) { set_size(pn_bg, PANEL_W, 544); set_pos(pn_bg, SX(PANEL_W / 2), 0); set_color(pn_bg, 0.07f, 0.08f, 0.11f, 0.86f); }
+  rr_make(&pn_hl, plugin, scene, 4, 1, 1, 1, 1);
+  pn_heading = make_text(plugin, scene, MKD_ID(0x33), TEXT_TITLE, 24, 20, PANEL_W - 40, 44);
+  for (int i = 0; i < PANEL_SLOTS; i++) {
+    pn_label[i] = make_text(plugin, scene, MKD_ID(0x34 + i), TEXT_SMALL, 8, 0, PANEL_W - 40, 30);  // 20 px margin of its own
+    pn_value[i] = make_text(plugin, scene, MKD_ID(0x44 + i), TEXT_SMALL, PANEL_W - 120, 0, 100, 30);
   }
   qm_show(0);
-  switch (qm_sel) {
-  case 0: r = sceAppMgrDestroyOtherApp(); break;
-  case 1: r = open_settings(); break;
-  case 2: r = scePowerRequestSuspend(); break;
-  case 3: r = scePowerRequestStandby(); break;
-  case 4: r = scePowerRequestColdReset(); break;
+}
+
+// The PSN activity feed (ur0:user/00/shell/db/act.db): "has earned a trophy in ..." etc., newest first.
+#define ACT_MAX 10
+static char act_text[ACT_MAX][72];
+static int64_t act_rowid[ACT_MAX];
+static int act_n;
+static void act_row(int64_t rowid, db_col *c, int n, void *ud) {
+  if (n < 21 || c[10].type != 2) return;
+  int slot = act_n < ACT_MAX ? act_n++ : -1;
+  if (slot < 0) {  // keep the newest ACT_MAX
+    int old = 0;
+    for (int i = 1; i < ACT_MAX; i++) if (act_rowid[i] < act_rowid[old]) old = i;
+    if (rowid < act_rowid[old]) return;
+    slot = old;
   }
-  log_line("quick menu: %s -> 0x%08X\n", quick_title[qm_sel], r);
+  act_rowid[slot] = rowid;
+  char game[40], msg[72];
+  copy_col(game, sizeof(game), &c[20]);
+  copy_col(msg, sizeof(msg), &c[10]);
+  for (char *p = msg; *p; p++) if (*p == '\n') *p = ' ';
+  sceClibSnprintf(act_text[slot], sizeof(act_text[slot]), "%s: %s", game[0] && sceClibStrcmp(game, "None") ? game : "PSN", msg);
+}
+static void load_activity(void) {
+  act_n = 0;
+  if (db_open(&db, "ur0:user/00/shell/db/act.db") < 0) return;
+  int r = db_table_root(&db, "tbl_statusMainTable");
+  if (r) db_walk(&db, r, 0, act_row, 0);
+  db_close(&db);
+  for (int i = 1; i < act_n; i++)  // newest first
+    for (int j = i; j > 0 && act_rowid[j - 1] < act_rowid[j]; j--) {
+      int64_t t = act_rowid[j]; act_rowid[j] = act_rowid[j - 1]; act_rowid[j - 1] = t;
+      char s[72]; sceClibMemcpy(s, act_text[j], 72); sceClibMemcpy(act_text[j], act_text[j - 1], 72); sceClibMemcpy(act_text[j - 1], s, 72);
+    }
+}
+
+// Fills the panel for one kind of menu and opens it.
+static void qm_open_kind(int kind) {
+  const app_t *a = tab_len ? &apps[tab_list[selected]] : 0;
+  qm_kind = kind;
+  nprows = 0; pscroll = 0;
+  char s[96];
+  if (kind == MENU_QUICK) {
+    if (pn_heading) set_text(pn_heading, "Quick Menu");
+    prow_add(ROW_HEAD, 0, "Notifications", 0);
+    prow_add(ROW_ITEM, ACT_ACTIVITY, "Activity", 0);
+    prow_add(ROW_HEAD, 0, "Music", 0);
+    prow_add(ROW_ITEM, ACT_MUSIC, "Home Screen Music", 0);
+    prow_add(ROW_ITEM, ACT_MUSIC_VOL, "Music Volume", 0);
+    prow_add(ROW_HEAD, 0, "Sound and Screen", 0);
+    prow_add(ROW_ITEM, ACT_SYS_VOL, "Volume", 0);
+    prow_add(ROW_ITEM, ACT_BRIGHT, "Brightness", 0);
+    prow_add(ROW_ITEM, ACT_SOUNDS, "Menu Sounds", 0);
+    prow_add(ROW_HEAD, 0, "Application", 0);
+    prow_add(ROW_ITEM, ACT_CLOSE, "Close Application", 0);
+    prow_add(ROW_HEAD, 0, "System", 0);
+    prow_add(ROW_ITEM, ACT_SETTINGS, "Settings", 0);
+    prow_add(ROW_ITEM, ACT_REST, "Enter Rest Mode", 0);
+    prow_add(ROW_ITEM, ACT_OFF, "Turn Off PS Vita", 0);
+    prow_add(ROW_ITEM, ACT_RESTART, "Restart PS Vita", 0);
+  } else if (kind == MENU_OPTIONS && a) {
+    if (pn_heading) set_text(pn_heading, a->title);
+    prow_add(ROW_ITEM, ACT_PLAY, is_running(a) ? "Resume" : a->tab == TAB_GAMES ? "Play" : "Open", 0);
+    prow_add(ROW_ITEM, ACT_INFO, "Information", 0);
+    prow_add(ROW_ITEM, ACT_CLOSE, "Close Application", 0);
+  } else if (kind == MENU_INFO && a) {
+    if (pn_heading) set_text(pn_heading, a->title);
+    prow_add(ROW_HEAD, 0, "Title ID", 0);
+    sceClibSnprintf(s, sizeof(s), "%s (%s)", a->id, a->tab == TAB_GAMES ? "Games" : "Media");
+    prow_add(ROW_LINE, 0, s, 0);
+    prow_add(ROW_HEAD, 0, "Trophies", 0);
+    if (a->trophy_progress >= 0) sceClibSnprintf(s, sizeof(s), "%d%%: %d of %d earned", a->trophy_progress, a->trophy_got, a->trophy_total);
+    else sceClibSnprintf(s, sizeof(s), "No trophies");
+    prow_add(ROW_LINE, 0, s, 0);
+    prow_add(ROW_HEAD, 0, "Activity", 0);
+    played_text(a, s, sizeof(s));
+    prow_add(ROW_LINE, 0, s, 0);
+  } else if (kind == MENU_ACTIVITY) {
+    if (pn_heading) set_text(pn_heading, "Activity");
+    load_activity();
+    if (!act_n) prow_add(ROW_LINE, 0, "Nothing yet", 0);
+    for (int i = 0; i < act_n; i++) prow_add(ROW_LINE, 0, act_text[i], 0);
+  }
+  psel = 0;
+  while (psel < nprows && !prow_pickable(psel)) psel++;
+  if (psel >= nprows) psel = 0;
+  prow_values();
+  qm_show(1);
+  if (qm_open) panel_draw();
+}
+
+static void slider(int action, int delta) {
+  if (action == ACT_MUSIC_VOL) { set_music_vol += delta * 5; if (set_music_vol < 0) set_music_vol = 0; if (set_music_vol > 100) set_music_vol = 100; save_settings(); }
+  else if (action == ACT_SYS_VOL) {
+    int v = 0;
+    sceAVConfigGetSystemVol(&v);
+    v += delta; if (v < 0) v = 0; if (v > 30) v = 30;
+    sceAVConfigSetSystemVol(v);
+  } else if (action == ACT_BRIGHT) {
+    int max = 0;
+    set_bright += delta * 10; if (set_bright < 10) set_bright = 10; if (set_bright > 100) set_bright = 100;
+    if (sceAVConfigGetDisplayMaxBrightness(&max) >= 0 && max > 0) sceAVConfigSetDisplayBrightness(max * set_bright / 100);
+    save_settings();
+  } else return;
+  se(SE_MOVE);
+  prow_values();
+  panel_draw();
+}
+
+static void launch_selected(void);
+static void qm_choose(void) {
+  if (qm_kind == MENU_INFO || qm_kind == MENU_ACTIVITY) {  // back to where they came from
+    qm_open_kind(qm_kind == MENU_INFO ? MENU_OPTIONS : MENU_QUICK);
+    return;
+  }
+  if (!prow_pickable(psel)) return;
+  int r = 0, action = prows[psel].action;
+  switch (action) {
+  case ACT_ACTIVITY: qm_open_kind(MENU_ACTIVITY); return;
+  case ACT_INFO: qm_open_kind(MENU_INFO); return;
+  case ACT_MUSIC: set_music = !set_music; save_settings(); se(SE_MOVE); prow_values(); panel_draw(); return;
+  case ACT_SOUNDS: set_sounds = !set_sounds; save_settings(); se(SE_MOVE); prow_values(); panel_draw(); return;
+  case ACT_MUSIC_VOL: case ACT_SYS_VOL: case ACT_BRIGHT: slider(action, 1); return;
+  }
+  qm_show(0);
+  switch (action) {
+  case ACT_PLAY: launch_selected(); return;
+  case ACT_CLOSE: r = sceAppMgrDestroyOtherApp(); break;
+  case ACT_SETTINGS: r = open_settings(); break;
+  case ACT_REST: r = scePowerRequestSuspend(); break;
+  case ACT_OFF: r = scePowerRequestStandby(); break;
+  case ACT_RESTART: r = scePowerRequestColdReset(); break;
+  }
+  log_line("panel: action %d -> 0x%08X\n", action, r);
+}
+
+// The panel's controls while it's open: up / down (skipping headings), left / right for sliders,
+// Cross to choose, Circle / PS / Triangle to close (Circle goes back from a sub-list).
+static void panel_input(uint32_t pressed, uint32_t dir, int step) {
+  if (step && (dir & SCE_CTRL_UP)) {
+    int i = psel - 1;
+    while (i >= 0 && !prow_pickable(i)) i--;
+    if (i >= 0) { psel = i; se(SE_MOVE); }
+    else if (pscroll > 0) pscroll--;  // read-only lists: just scroll
+    panel_draw();
+  }
+  if (step && (dir & SCE_CTRL_DOWN)) {
+    int i = psel + 1;
+    while (i < nprows && !prow_pickable(i)) i++;
+    if (i < nprows) { psel = i; se(SE_MOVE); }
+    else if (pscroll < nprows - 1) pscroll++;
+    panel_draw();
+  }
+  if (step && (dir & SCE_CTRL_LEFT) && prow_pickable(psel)) slider(prows[psel].action, -1);
+  if (step && (dir & SCE_CTRL_RIGHT) && prow_pickable(psel)) slider(prows[psel].action, 1);
+  if (pressed & SCE_CTRL_CROSS) qm_choose();
+  else if (pressed & SCE_CTRL_CIRCLE) {
+    if (qm_kind == MENU_INFO) qm_open_kind(MENU_OPTIONS);
+    else if (qm_kind == MENU_ACTIVITY) qm_open_kind(MENU_QUICK);
+    else qm_show(0);
+  } else if (pressed & (SCE_CTRL_PSBUTTON | SCE_CTRL_TRIANGLE)) qm_show(0);
 }
 
 // ---------- background art ----------
@@ -1279,6 +1579,8 @@ static void reload_apps(void) {
   drop_art();
   app_count = 0;
   page_count = 0;
+  library_mode = 0;
+  library_index = -1;
   load_apps();
   for (int i = 0; i < MAX_APPS; i++) {
     if (!tiles[i]) continue;
@@ -1311,7 +1613,6 @@ static void check_refresh(void) {
 static volatile int stopping;
 #define MUSIC_FILE ASSET_DIR "/music.pcm"
 #define MUSIC_GRAIN 1024
-#define MUSIC_VOLUME 0.35f
 static volatile int music_want;
 static volatile SceInt64 music_heartbeat;
 
@@ -1326,7 +1627,7 @@ static int music_thread(SceSize args, void *argp) {
   float level = 0;
   while (!stopping) {
     int alive = sceKernelGetProcessTimeWide() - music_heartbeat < 300000;  // home screen still ticking
-    float want = music_want && alive ? MUSIC_VOLUME : 0;
+    float want = music_want && alive && set_music ? set_music_vol / 100.0f : 0;
     level += (want - level) * 0.05f;  // ~0.5 s fades
     if (level < 0.002f && want == 0) { level = 0; sceKernelDelayThread(50000); continue; }
     int n = sceIoRead(fd, buf, sizeof(buf));
@@ -1353,6 +1654,10 @@ static int icons_loaded;
 
 static int wanted(int i) {  // is app i near the visible part of the current tab's row?
   if (apps[i].tab != tab) return 0;
+  if (library_mode) {
+    for (int k = first_visible; k < first_visible + 2 * GRID_COLS && k < tab_len; k++) if (tab_list[k] == i) return 1;
+    return 0;
+  }
   for (int k = first_visible - ICONS_BEFORE; k <= first_visible + ICONS_AFTER; k++)
     if (k >= 0 && k < tab_len && tab_list[k] == i) return 1;
   return 0;
@@ -1369,7 +1674,9 @@ static void update_icons(void) {
       return;
     }
   }
-  for (int k = first_visible - ICONS_BEFORE; k <= first_visible + ICONS_AFTER; k++) {
+  int k0 = library_mode ? first_visible : first_visible - ICONS_BEFORE;
+  int k1 = library_mode ? first_visible + 2 * GRID_COLS - 1 : first_visible + ICONS_AFTER;
+  for (int k = k0; k <= k1; k++) {
     if (k < 0 || k >= tab_len) continue;
     int i = tab_list[k];
     if (icon_state[i] != 0 || !tiles[i]) continue;
@@ -1407,6 +1714,18 @@ static void load_masks(void) {
   if (!circle_surface) circle_surface = load_surface(circle_png, sizeof(circle_png), &err);
   for (int c = 0; c < 4; c++) qdisc_surface[c] = load_surface(qdisc_png[c], qdisc_png_size[c], &err);
   log_line("discs: %s\n", qdisc_surface[0] && qdisc_surface[3] ? "ready" : "failed");
+  if (avatar_widget) {  // the avatar picture (round), or a plain person
+    void *av = 0;
+    SceUID af = sceIoOpen(ASSET_DIR "/avatar.png", SCE_O_RDONLY, 0);
+    if (af >= 0) {
+      int n = sceIoRead(af, icon_buf, sizeof(icon_buf));
+      sceIoClose(af);
+      if (n > 0 && n < (int)sizeof(icon_buf)) av = load_surface(icon_buf, n, &err);
+      if (av) round_texture_r(av, 0.5f);
+    }
+    if (!av) av = load_surface(person_png, sizeof(person_png), &err);
+    if (av) { set_texture(avatar_widget, av); set_color(avatar_widget, 1, 1, 1, 1); paf_widget_set_show_alpha(avatar_widget, 1.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
+  }
   void *gear = load_surface(gear_png, sizeof(gear_png), &err);
   if (gear && gear_widget) {
     set_texture(gear_widget, gear);
@@ -1484,21 +1803,14 @@ static void on_frame(void *ud) {
     return;
   }
 
-  if (qm_open) {  // the quick menu has the controls while it's open
-    if (qm_kind != MENU_INFO && (pressed & SCE_CTRL_UP)) { qm_sel = (qm_sel + qm_count - 1) % qm_count; qm_place_highlight(); se(SE_MOVE); }
-    if (qm_kind != MENU_INFO && (pressed & SCE_CTRL_DOWN)) { qm_sel = (qm_sel + 1) % qm_count; qm_place_highlight(); se(SE_MOVE); }
-    if (pressed & SCE_CTRL_CROSS) qm_choose();
-    else if (pressed & (SCE_CTRL_CIRCLE | SCE_CTRL_PSBUTTON)) qm_show(0);
-    return;
-  }
-  if (pressed & SCE_CTRL_PSBUTTON) {
+  if ((pressed & SCE_CTRL_PSBUTTON) && !qm_open) {
     if (ignore_next_ps || steady < 30) log_line("PS ignored (steady %d, after launch %d)\n", steady, ignore_next_ps);
     else if (frames > ICON_START_FRAME) { qm_open_kind(MENU_QUICK); ignore_next_ps = 0; return; }
     ignore_next_ps = 0;
   }
-  if ((pressed & SCE_CTRL_TRIANGLE) && frames > ICON_START_FRAME && tab_len) { qm_open_kind(MENU_OPTIONS); return; }  // the PS5 Options button
-  if (pressed & SCE_CTRL_LTRIGGER) switch_tab(TAB_GAMES);
-  if (pressed & SCE_CTRL_RTRIGGER) switch_tab(TAB_MEDIA);
+  if ((pressed & SCE_CTRL_TRIANGLE) && !qm_open && frames > ICON_START_FRAME && tab_len) { qm_open_kind(MENU_OPTIONS); return; }  // the PS5 Options button
+  if ((pressed & SCE_CTRL_LTRIGGER) && !qm_open) switch_tab(TAB_GAMES);
+  if ((pressed & SCE_CTRL_RTRIGGER) && !qm_open) switch_tab(TAB_MEDIA);
   // the left stick works like the D-pad
   uint32_t dir = pad.buttons & (SCE_CTRL_LEFT | SCE_CTRL_RIGHT | SCE_CTRL_UP | SCE_CTRL_DOWN);
   if (pad.lx < 50) dir |= SCE_CTRL_LEFT;
@@ -1510,6 +1822,16 @@ static void on_frame(void *ud) {
   else hold_frames = 0;
   last_dir = dir;
   int step = dir && (hold_frames == 0 || (hold_frames > 18 && hold_frames % 5 == 0));
+  if (qm_open) { panel_input(pressed, dir, step); return; }  // the panel has the controls while it's open
+  if (library_mode) {
+    if (step && (dir & SCE_CTRL_RIGHT)) move_to(selected + 1);
+    if (step && (dir & SCE_CTRL_LEFT)) move_to(selected - 1);
+    if (step && (dir & SCE_CTRL_DOWN)) move_to(selected + GRID_COLS < tab_len ? selected + GRID_COLS : tab_len - 1);
+    if (step && (dir & SCE_CTRL_UP) && selected >= GRID_COLS) move_to(selected - GRID_COLS);
+    if ((pressed & SCE_CTRL_CROSS) && frames > ICON_START_FRAME) launch_selected();
+    if (pressed & SCE_CTRL_CIRCLE) set_library(0);
+    return;
+  }
   if (focus == FOCUS_ROW) {
     if (step && (dir & SCE_CTRL_RIGHT)) move_to(selected + 1);
     if (step && (dir & SCE_CTRL_LEFT)) move_to(selected - 1);
@@ -1518,10 +1840,11 @@ static void on_frame(void *ud) {
     if ((pressed & SCE_CTRL_CROSS) && frames > ICON_START_FRAME) launch_selected();
   } else if (focus == FOCUS_TOP) {
     if (step && (dir & SCE_CTRL_LEFT) && top_sel > 0) { top_sel--; style_buttons(); se(SE_MOVE); }
-    if (step && (dir & SCE_CTRL_RIGHT) && top_sel < 2) { top_sel++; style_buttons(); se(SE_MOVE); }
+    if (step && (dir & SCE_CTRL_RIGHT) && top_sel < 3) { top_sel++; style_buttons(); se(SE_MOVE); }
     if ((step && (dir & SCE_CTRL_DOWN)) || (pressed & SCE_CTRL_CIRCLE)) { focus = FOCUS_ROW; style_buttons(); se(SE_MOVE); }
     if ((pressed & SCE_CTRL_CROSS) && frames > ICON_START_FRAME) {
-      if (top_sel == 2) open_settings();
+      if (top_sel == 3) open_settings();
+      else if (top_sel == 2) qm_open_kind(MENU_QUICK);  // the profile opens the panel
       else { switch_tab(top_sel); focus = FOCUS_ROW; style_buttons(); }
     }
   } else {
@@ -1551,7 +1874,8 @@ static void on_frame(void *ud) {
   } else if (touch_down) {
     touch_down = 0;
     if (!touch_moved && frames > ICON_START_FRAME) {
-      if (touch_y / 2 < 50 && touch_x / 2 >= GEAR_X - 10 && touch_x / 2 <= GEAR_X + GEAR_S + 10) open_settings();
+      if (touch_y / 2 < 50 && touch_x / 2 >= GEAR_X - 8 && touch_x / 2 <= GEAR_X + GEAR_S + 10) open_settings();
+      else if (touch_y / 2 < 50 && touch_x / 2 >= AVATAR_X - 8 && touch_x / 2 < GEAR_X - 8) qm_open_kind(MENU_QUICK);
       else if (tab_at(touch_x, touch_y) >= 0) switch_tab(tab_at(touch_x, touch_y));
       else if (on_play_button(touch_x, touch_y)) launch_selected();
       else if (on_more_button(touch_x, touch_y) && tab_len) qm_open_kind(MENU_OPTIONS);
@@ -1587,6 +1911,7 @@ static void build_home(void *plugin, void *scene) {
   if (art_dim) { set_size(art_dim, 960.0f, 544.0f); set_pos(art_dim, 0, 0); set_color(art_dim, 0, 0, 0, 0.3f); paf_widget_set_show_alpha(art_dim, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
 
 
+  load_settings();
   load_apps();
   icon_pool = paf_default_surface_pool();
   // creation order = drawing order: frame, tiles, buttons, texts, then the corner masks on top
@@ -1611,6 +1936,12 @@ static void build_home(void *plugin, void *scene) {
   tab_text[TAB_MEDIA] = make_text(la_tabs ? la_tabs : plugin, scene, MKD_ID(0x11), la_tabs ? TEXT_BUTTON : TEXT_SMALL, TAB_MEDIA_X - TAB_W / 2, 14, TAB_W, 34);
   if (tab_text[TAB_MEDIA]) { set_text(tab_text[TAB_MEDIA], "Media"); set_color(tab_text[TAB_MEDIA], 0.6f, 0.62f, 0.68f, 1.0f); }
   battery_text = make_text(plugin, scene, MKD_ID(0x17), TEXT_SMALL, 775, 16, 90, 30);
+  // profile: the PSN online id from ur0:user/00/np/myprofile.dat, its avatar from our assets
+  SceUID pf = sceIoOpen("ur0:user/00/np/myprofile.dat", SCE_O_RDONLY, 0);
+  if (pf >= 0) { sceIoRead(pf, online_id, 16); online_id[16] = 0; sceIoClose(pf); }
+  avatar_widget = make_plane(plugin, scene, MKD_ID(0x1D));
+  if (avatar_widget) { set_size(avatar_widget, AVATAR_S, AVATAR_S); set_pos(avatar_widget, SX(AVATAR_X + AVATAR_S / 2), SY(GEAR_Y + GEAR_S / 2)); paf_widget_set_show_alpha(avatar_widget, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
+  log_line("profile: %s\n", online_id[0] ? online_id : "(no PSN account)");
   gear_widget = make_plane(plugin, scene, MKD_ID(0x1C));
   if (gear_widget) { set_size(gear_widget, GEAR_S, GEAR_S); set_pos(gear_widget, SX(GEAR_X + GEAR_S / 2), SY(GEAR_Y + GEAR_S / 2)); paf_widget_set_show_alpha(gear_widget, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
   clock_text = make_text(plugin, scene, MKD_ID(0x12), TEXT_SMALL, 865, 16, 90, 30);
@@ -1755,7 +2086,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.13.2 loaded\n");
+  log_line("--- mkd-ps5shell 0.14 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

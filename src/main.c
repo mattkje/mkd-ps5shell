@@ -2016,7 +2016,7 @@ static SceUID template_hook = -1, io_shell_hook = -1, io_paf_hook = -1;
 // which app pictures get read (the splash shown while an app starts).
 static int template_open(void *plugin, void *parent, const paf_idparam *id, const void *param) {
   int r = TAI_CONTINUE(int, template_ref, plugin, parent, id, param);
-  if (built == 1 && id) log_line("template 0x%08X plugin %p parent %p -> %d\n", id->hash, plugin, parent, r);
+  if (built == 1 && id && plugin == paf_plugin_find("power_manage_plugin")) log_line("template 0x%08X (power) parent %p -> %d\n", id->hash, parent, r);
   return r;
 }
 static int interesting(const char *path) {
@@ -2122,16 +2122,16 @@ static int hook_when_ready(SceSize args, void *argp) {
   pool_ctor_hook = taiHookFunctionImport(&pool_ctor_ref, TAI_MAIN_MODULE, LIB_PAF_GRAPHICS, NID_SURFACEPOOL_CTOR, pool_ctor);
   log_line("hook SurfacePool ctor: 0x%08X\n", pool_ctor_hook);
   template_hook = taiHookFunctionImport(&template_ref, TAI_MAIN_MODULE, LIB_PAF_TOPLEVEL, NID_TEMPLATEOPEN, template_open);
-  io_shell_hook = taiHookFunctionImport(&io_shell_ref, TAI_MAIN_MODULE, LIB_SCELIBKERNEL, NID_SCEIOOPEN, io_open_shell);
-  io_paf_hook = taiHookFunctionImport(&io_paf_ref, "ScePaf", LIB_SCELIBKERNEL, NID_SCEIOOPEN, io_open_paf);
-  log_line("hooks: TemplateOpen 0x%08X, sceIoOpen shell 0x%08X paf 0x%08X\n", template_hook, io_shell_hook, io_paf_hook);
+  // (file-read hooks in the shell and PAF crashed the shell at boot: not used)
+  (void)io_open_shell; (void)io_open_paf;
+  log_line("hooks: TemplateOpen 0x%08X\n", template_hook);
   log_line("hooks: PageOpen 0x%08X after %d ms, PageClose 0x%08X\n", open_id_hook, tries, close_id_hook);
   return sceKernelExitDeleteThread(0);
 }
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.14.2 loaded\n");
+  log_line("--- mkd-ps5shell 0.14.3 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

@@ -1750,6 +1750,7 @@ static int hold_frames, touch_down, touch_x, touch_y, touch_moved;
 static int steady;
 static SceInt64 last_frame_time;
 
+static void power_dialog_frame(void);
 static void on_frame(void *ud) {
   if (built != 1) return;
   frames++;
@@ -1761,6 +1762,7 @@ static void on_frame(void *ud) {
   update_icons();
   animate();
   update_art();
+  power_dialog_frame();
   if (frames % 30 == 1) update_clock();
   if (frames % 30 == 15) { update_running(); hide_status_bar(); }
   if (frames % 120 == 60 && frames > ICON_START_FRAME && !qm_open) check_refresh();
@@ -2020,20 +2022,41 @@ static SceUID template_hook = -1, io_shell_hook = -1, io_paf_hook = -1;
 // Restyled in place, so the buttons keep working: a dark see-through background, and rounded
 // pills instead of the Vita's gradient buttons (dark for Cancel, PlayStation blue for Power Off).
 static void *pill_dark, *pill_blue;
-// FindChild only looks at direct children: go through the template's top widget first.
-static void *find_in(void *parent, uint32_t via, uint32_t id) {
+// Finds a widget of a template: directly, through the template's top widget, or with FindChild's
+// option 1 (searching deeper). Logs which way worked.
+static void *find_in(void *parent, uint32_t via, uint32_t id, int *how) {
   paf_idparam a = idparam(via), b = idparam(id);
+  void *w = paf_widget_find_child(parent, &b, 0);
+  if (w) { *how = 1; return w; }
   void *top = paf_widget_find_child(parent, &a, 0);
-  void *w = top ? paf_widget_find_child(top, &b, 0) : 0;
-  if (!w) w = paf_widget_find_child(parent, &b, 0);
-  return w;
+  if (top && (w = paf_widget_find_child(top, &b, 0))) { *how = 2; return w; }
+  if ((w = paf_widget_find_child(parent, &b, 1))) { *how = 3; return w; }
+  *how = top ? -2 : -1;
+  return 0;
 }
-static void restyle_child(void *parent, uint32_t via, uint32_t id, void *texture, int log) {
-  void *w = find_in(parent, via, id);
-  if (log) log_line("power dialog: 0x%08X -> %p\n", id, w);
-  if (!w) return;
+// returns 1 once done (found)
+static int restyle_child(void *parent, uint32_t via, uint32_t id, void *texture, int log) {
+  int how = 0;
+  void *w = find_in(parent, via, id, &how);
+  if (log || w) log_line("power dialog: 0x%08X -> %p (way %d)\n", id, w, how);
+  if (!w) return 0;
   if (texture) { set_texture(w, texture); set_color(w, 1, 1, 1, 1); }
   else set_color(w, 0.03f, 0.04f, 0.07f, 0.88f);  // the background
+  return 1;
+}
+
+// The dialog's templates may still be building when TemplateOpen returns: keep trying for a
+// second from the frame callback.
+static void *pd_bg_parent, *pd_btn_parent;
+static uint32_t pd_btn_id;
+static int pd_tries, pd_bg_done, pd_btn_done, pd_img_done;
+static void power_dialog_frame(void) {
+  if (pd_tries <= 0) return;
+  pd_tries--;
+  int last = pd_tries == 0;
+  if (pd_bg_parent && !pd_bg_done) pd_bg_done = restyle_child(pd_bg_parent, 0x7527FCCD, 0xD97527FC, 0, last);
+  if (pd_btn_parent && !pd_btn_done) pd_btn_done = restyle_child(pd_btn_parent, 0xE8D97527, pd_btn_id, pill_dark, last);
+  if (pd_btn_parent && !pd_img_done) pd_img_done = restyle_child(pd_btn_parent, 0xE8D97527, 0xDE1F6BE8, pill_blue, last);
 }
 static int template_open(void *plugin, void *parent, const paf_idparam *id, const void *param) {
   int r = TAI_CONTINUE(int, template_ref, plugin, parent, id, param);
@@ -2042,10 +2065,10 @@ static int template_open(void *plugin, void *parent, const paf_idparam *id, cons
     int e = 0;
     if (!pill_dark) pill_dark = load_surface(pill_dark_png, sizeof(pill_dark_png), &e);
     if (!pill_blue) pill_blue = load_surface(pill_blue_png, sizeof(pill_blue_png), &e);
-    if (id->hash == 0x26ED2778) restyle_child(parent, 0x7527FCCD, 0xD97527FC, 0, 1);         // group > plane
-    if (id->hash == 0xA50912E8) restyle_child(parent, 0xE8D97527, 0x1F6BE8D9, pill_dark, 1);  // box > button
-    if (id->hash == 0x0EFF7771) restyle_child(parent, 0xE8D97527, 0x70DE1F6B, pill_dark, 1);
-    if (id->hash != 0x26ED2778) restyle_child(parent, 0xE8D97527, 0xDE1F6BE8, pill_blue, 1);
+    if (id->hash == 0x26ED2778) { pd_bg_parent = parent; pd_bg_done = 0; }   // group > plane
+    else { pd_btn_parent = parent; pd_btn_id = id->hash == 0xA50912E8 ? 0x1F6BE8D9 : 0x70DE1F6B; pd_btn_done = pd_img_done = 0; }  // box > buttons
+    pd_tries = 60;
+    log_line("power dialog: template 0x%08X opened, parent %p\n", id->hash, parent);
   }
   return r;
 }
@@ -2161,7 +2184,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.15.1 loaded\n");
+  log_line("--- mkd-ps5shell 0.15.2 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

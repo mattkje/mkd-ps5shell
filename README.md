@@ -10,6 +10,16 @@ button, and the PS5 "Press the PS button" start screen instead of the peel lock 
 Built for firmware **3.65** (HENkaku Ensō). Everything version-specific is verified at runtime
 and falls back to the stock behaviour when it doesn't match.
 
+## Screenshots
+
+Taken from the Vita's USB video output (960x544).
+
+| Home: art, game hub, trophy card | Options panel ("..." / Triangle) |
+|---|---|
+| ![Home](screenshots/home.png) | ![Options panel](screenshots/options-panel.png) |
+| **Controller focus on the buttons** | **Controller focus on the top bar** |
+| ![Buttons focus](screenshots/buttons-focus.png) | ![Top bar focus](screenshots/top-bar-focus.png) |
+
 ## Build and install
 
 Needs VitaSDK (standard hard-float build) at `~/.local/share/vitasdk` with taiHEN (`vdpm taihen`).

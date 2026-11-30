@@ -1687,24 +1687,34 @@ static int music_thread(SceSize args, void *argp) {
 // ---------- per frame ----------
 // Icons stay loaded only for tiles near the visible part of the row: one icon is dropped or loaded
 // per frame, dropping first. The default pool held 14 icons (and fails cleanly past that).
-#define ICONS_BEFORE 1
-#define ICONS_AFTER 10
 static int icons_loaded;
 
-static int wanted(int i) {  // is app i near the visible part of the current tab's row?
+// The icons worth having loaded: the tiles on screen (9 in the row; in the grid the 9 around the
+// selection), nearest to the selection first.
+#define ICONS_ON_SCREEN 9
+#define POOL_FULL 0x80AF2200
+static int icon_cap = ICONS_ON_SCREEN;   // lowered when the shared pool says it's full
+static int icon_retry[MAX_APPS];          // frame before which a "pool full" icon isn't retried
+
+static void icon_window(int *k0, int *k1) {
+  if (library_mode) { *k0 = selected - ICONS_ON_SCREEN / 2; if (*k0 < first_visible) *k0 = first_visible; }
+  else *k0 = first_visible;
+  *k1 = *k0 + ICONS_ON_SCREEN - 1;
+  if (*k0 < 0) *k0 = 0;
+  if (*k1 >= tab_len) *k1 = tab_len - 1;
+}
+
+static int wanted(int i) {
   if (apps[i].tab != tab) return 0;
-  if (library_mode) {
-    for (int k = first_visible; k < first_visible + 2 * GRID_COLS && k < tab_len; k++) if (tab_list[k] == i) return 1;
-    return 0;
-  }
-  for (int k = first_visible - ICONS_BEFORE; k <= first_visible + ICONS_AFTER; k++)
-    if (k >= 0 && k < tab_len && tab_list[k] == i) return 1;
+  int k0, k1;
+  icon_window(&k0, &k1);
+  for (int k = k0; k <= k1; k++) if (tab_list[k] == i) return 1;
   return 0;
 }
 
 static void update_icons(void) {
   if (frames < ICON_START_FRAME) return;
-  for (int i = 0; i < app_count; i++) {
+  for (int i = 0; i < app_count; i++) {  // drop what scrolled away first
     if (icon_state[i] == 1 && !wanted(i)) {
       set_texture(tiles[i], 0);
       set_color(tiles[i], PLACEHOLDER);
@@ -1713,20 +1723,34 @@ static void update_icons(void) {
       return;
     }
   }
-  int k0 = library_mode ? first_visible : first_visible - ICONS_BEFORE;
-  int k1 = library_mode ? first_visible + 2 * GRID_COLS - 1 : first_visible + ICONS_AFTER;
-  for (int k = k0; k <= k1; k++) {
-    if (k < 0 || k >= tab_len) continue;
-    int i = tab_list[k];
-    if (icon_state[i] != 0 || !tiles[i]) continue;
-    int rounded = 0;
-    int r = load_icon(tiles[i], &apps[i], &rounded);
-    icon_rounded[i] = rounded;
-    if (r == 0 && !rounded) log_line("icon %s: not rounded (format or palette full)\n", apps[i].id);
-    icon_state[i] = r == 0 ? 1 : 2;
-    if (r == 0) { icons_loaded++; set_color(tiles[i], 1.0f, 1.0f, 1.0f, 1.0f); }  // untinted icon
-    else log_line("icon %s: 0x%08X\n", apps[i].id, r);
-    return;
+  if (icons_loaded >= icon_cap) return;
+  int k0, k1;
+  icon_window(&k0, &k1);
+  for (int d = 0; d <= k1 - k0; d++) {  // outward from the selection
+    for (int side = 0; side < 2; side++) {
+      int k = side ? selected - d : selected + d;
+      if (k < k0 || k > k1 || (side && d == 0)) continue;
+      int i = tab_list[k];
+      if (icon_state[i] != 0 || !tiles[i] || frames < icon_retry[i]) continue;
+      int rounded = 0;
+      int r = load_icon(tiles[i], &apps[i], &rounded);
+      icon_rounded[i] = rounded;
+      if (r == 0) {
+        icon_state[i] = 1;
+        icons_loaded++;
+        set_color(tiles[i], 1.0f, 1.0f, 1.0f, 1.0f);  // untinted icon
+        if (!rounded) log_line("icon %s: not rounded (format or palette full)\n", apps[i].id);
+      } else if ((uint32_t)r == POOL_FULL) {
+        // the shared pool is full: keep below this many from now on, try this one again later
+        icon_cap = icons_loaded > 3 ? icons_loaded : 3;
+        icon_retry[i] = frames + 90;
+        log_line("icon %s: pool full at %d icons, keeping to %d\n", apps[i].id, icons_loaded, icon_cap);
+      } else {
+        icon_state[i] = 2;  // no icon file
+        log_line("icon %s: 0x%08X\n", apps[i].id, r);
+      }
+      return;
+    }
   }
 }
 
@@ -2223,7 +2247,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.16.1 loaded\n");
+  log_line("--- mkd-ps5shell 0.16.2 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

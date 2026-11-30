@@ -39,6 +39,12 @@ Then reboot the Vita. The plugin logs to `ux0:data/mkd-ps5shell.log`.
 (`ux0:data/mkd-ps5shell.guard`) also skips the home screen changes on the next boot if the
 previous one crashed within ~20 s of building it.
 
+## Building your own
+
+**docs/CONTEXT.md** collects everything found along the way (which PAF calls work on 3.65, the
+shell's page and widget IDs, where the data lives, and the rules that each cost a crash), so you
+or your AI assistant can start from there. CLAUDE.md points Claude Code at it.
+
 ## Layout
 
 - `src/main.c` – the plugin. `src/appdb.h` – a read-only SQLite reader (the shell's own SQLite

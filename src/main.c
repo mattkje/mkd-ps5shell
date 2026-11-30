@@ -1632,6 +1632,10 @@ static void reload_apps(void) {
   fill_tab();
   selected = 0;
   for (int k = 0; k < tab_len; k++) if (!sceClibStrcmp(apps[tab_list[k]].id, keep)) selected = k;
+  char order[160];
+  int n = 0;
+  for (int k = 0; k < tab_len && k < 14 && n < (int)sizeof(order) - 12; k++) n += sceClibSnprintf(order + n, sizeof(order) - n, "%s ", apps[tab_list[k]].id);
+  log_line("refresh: row %s(selected %d of %d, library %d)\n", order, selected, tab_len, library_index);
   first_visible = selected > FIRST_SLOTS ? selected - FIRST_SLOTS : 0;
   retarget();
   for (int i = 0; i < app_count; i++) cur[i] = target[i];
@@ -1843,7 +1847,12 @@ static void on_frame(void *ud) {
     // back home: the PS button (also the one that brought us back), or the app closed
     // (the running list lags behind a launch: give the app 2 s to show up in it)
     app_front_frames++;
-    if ((pressed & SCE_CTRL_PSBUTTON) || (running_n == 0 && app_front_frames > 120)) { app_in_front = 0; log_line("home: back in front\n"); }
+    if ((pressed & SCE_CTRL_PSBUTTON) || (running_n == 0 && app_front_frames > 120)) {
+      // closed without the PS button (e.g. from the quick menu): the next PS press is for us again
+      if (!(pressed & SCE_CTRL_PSBUTTON)) ignore_next_ps = 0;
+      app_in_front = 0;
+      log_line("home: back in front\n");
+    }
     touch_down = 0;
     return;
   }
@@ -2247,7 +2256,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.16.2 loaded\n");
+  log_line("--- mkd-ps5shell 0.16.3 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

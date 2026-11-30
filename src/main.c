@@ -2006,6 +2006,36 @@ static void build_home(void *plugin, void *scene) {
 
 // ---------- hooks ----------
 #define NID_PAGECLOSE_ID 0x3FE812F6  // Plugin::PageClose(IDParam const&, PageCloseParam const&)
+#define NID_TEMPLATEOPEN 0xAB0DB9B0  // Plugin::TemplateOpen(Widget*, IDParam const&, TemplateOpenParam const&)
+#define LIB_SCELIBKERNEL 0xCAE9ACE6
+#define NID_SCEIOOPEN 0x6C60AC61
+static tai_hook_ref_t template_ref, io_shell_ref, io_paf_ref;
+static SceUID template_hook = -1, io_shell_hook = -1, io_paf_hook = -1;
+
+// Diagnostics: which templates the shell opens (the power dialog is built from templates), and
+// which app pictures get read (the splash shown while an app starts).
+static int template_open(void *plugin, void *parent, const paf_idparam *id, const void *param) {
+  int r = TAI_CONTINUE(int, template_ref, plugin, parent, id, param);
+  if (built == 1 && id) log_line("template 0x%08X plugin %p parent %p -> %d\n", id->hash, plugin, parent, r);
+  return r;
+}
+static int interesting(const char *path) {
+  if (!path) return 0;
+  for (const char *p = path; *p; p++)
+    if (!sceClibStrncmp(p, "sce_sys", 7) || !sceClibStrncmp(p, "NPXS10015", 9)) return 1;
+  return 0;
+}
+static SceUID io_open_shell(const char *path, int flags, SceMode mode) {
+  SceUID r = TAI_CONTINUE(SceUID, io_shell_ref, path, flags, mode);
+  if (built == 1 && interesting(path)) log_line("open (shell) %s -> 0x%08X\n", path, r);
+  return r;
+}
+static SceUID io_open_paf(const char *path, int flags, SceMode mode) {
+  SceUID r = TAI_CONTINUE(SceUID, io_paf_ref, path, flags, mode);
+  if (built == 1 && interesting(path)) log_line("open (paf) %s -> 0x%08X\n", path, r);
+  return r;
+}
+
 #define LIB_PAF_GRAPHICS 0xA070D6A7
 #define NID_SURFACEPOOL_CTOR 0xEEC40427  // graph::SurfacePool::SurfacePool(void*, int, char const*, ...)
 static tai_hook_ref_t pool_ctor_ref;
@@ -2091,13 +2121,17 @@ static int hook_when_ready(SceSize args, void *argp) {
   close_id_hook = taiHookFunctionImport(&close_id_ref, TAI_MAIN_MODULE, LIB_PAF_TOPLEVEL, NID_PAGECLOSE_ID, page_close_id);
   pool_ctor_hook = taiHookFunctionImport(&pool_ctor_ref, TAI_MAIN_MODULE, LIB_PAF_GRAPHICS, NID_SURFACEPOOL_CTOR, pool_ctor);
   log_line("hook SurfacePool ctor: 0x%08X\n", pool_ctor_hook);
+  template_hook = taiHookFunctionImport(&template_ref, TAI_MAIN_MODULE, LIB_PAF_TOPLEVEL, NID_TEMPLATEOPEN, template_open);
+  io_shell_hook = taiHookFunctionImport(&io_shell_ref, TAI_MAIN_MODULE, LIB_SCELIBKERNEL, NID_SCEIOOPEN, io_open_shell);
+  io_paf_hook = taiHookFunctionImport(&io_paf_ref, "ScePaf", LIB_SCELIBKERNEL, NID_SCEIOOPEN, io_open_paf);
+  log_line("hooks: TemplateOpen 0x%08X, sceIoOpen shell 0x%08X paf 0x%08X\n", template_hook, io_shell_hook, io_paf_hook);
   log_line("hooks: PageOpen 0x%08X after %d ms, PageClose 0x%08X\n", open_id_hook, tries, close_id_hook);
   return sceKernelExitDeleteThread(0);
 }
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.14.1 loaded\n");
+  log_line("--- mkd-ps5shell 0.14.2 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);
@@ -2112,5 +2146,8 @@ int module_stop(SceSize args, void *argp) {
   if (open_id_hook >= 0) taiHookRelease(open_id_hook, open_id_ref);
   if (close_id_hook >= 0) taiHookRelease(close_id_hook, close_id_ref);
   if (pool_ctor_hook >= 0) taiHookRelease(pool_ctor_hook, pool_ctor_ref);
+  if (template_hook >= 0) taiHookRelease(template_hook, template_ref);
+  if (io_shell_hook >= 0) taiHookRelease(io_shell_hook, io_shell_ref);
+  if (io_paf_hook >= 0) taiHookRelease(io_paf_hook, io_paf_ref);
   return SCE_KERNEL_STOP_SUCCESS;
 }

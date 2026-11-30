@@ -107,6 +107,34 @@ for name, fx, fy in (('tl', 0, 0), ('tr', 1, 0), ('bl', 0, 1), ('br', 1, 1)):
     out.append(','.join(str(b) for b in png) + '};')
 out.append('static uint8_t *const qdisc_png[4] = { qdisc_tl_png, qdisc_tr_png, qdisc_bl_png, qdisc_br_png };')
 out.append('static const int qdisc_png_size[4] = { sizeof(qdisc_tl_png), sizeof(qdisc_tr_png), sizeof(qdisc_bl_png), sizeof(qdisc_br_png) };')
+# small white glyphs for the top bar (shapes from stock_icons.py, transparent background)
+import os, sys as _sys
+_sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import stock_icons
+def glyph(ops, size=40):
+    rows = []
+    k = 128 / size
+    for py in range(size):
+        row = bytearray()
+        for px in range(size):
+            cover = 0
+            for sy in range(4):
+                for sx in range(4):
+                    x, y = (px + (sx + .5) / 4) * k, (py + (sy + .5) / 4) * k
+                    inside = False
+                    for mode, shape in ops:
+                        if mode == stock_icons.ADD: inside = inside or shape(x, y)
+                        elif inside: inside = not shape(x, y)
+                    cover += inside
+            row += bytes((255, 255, 255, round(cover * 255 / 16)))
+        rows.append(bytes(row))
+    raw = b''.join(b'\0' + r for r in rows)
+    def chunk(t, b): return struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', size, size, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+g = glyph(stock_icons.gear())
+out.append(f'static uint8_t gear_png[{len(g)}] __attribute__((aligned(16))) = {{')
+out.append(','.join(str(b) for b in g) + '};')
 out.append('static uint8_t *const mask_png[4] = { ' + ', '.join(f'mask_{n}_png' for n in names) + ' };')
 out.append('static const int mask_png_size[4] = { ' + ', '.join(f'sizeof(mask_{n}_png)' for n in names) + ' };')
 open('src/masks.h', 'w').write('\n'.join(out) + '\n')

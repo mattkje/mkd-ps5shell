@@ -567,6 +567,16 @@ static void update_hub(const app_t *a);
 // Running apps (title ids), refreshed every half second: a marker under their tile, and "Resume".
 static char running_id[4][16];
 static int running_n;
+// The indicator shows its bar again by itself (it animates it in), so it's also moved off screen
+// and re-hidden every half second.
+static void *status_bar;
+static void hide_status_bar(void) {
+  if (!status_bar) return;
+  paf_widget_set_show_alpha(status_bar, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+  paf_v4 far = { 0, 2000.0f, 0, 0 };
+  paf_widget_set_pos(status_bar, &far, 0, ANIM_MOVE, 0, 0.0f, 0, 0);
+}
+
 static int is_running(const app_t *a) {
   for (int i = 0; i < running_n; i++) if (!sceClibStrcmp(running_id[i], a->id)) return 1;
   return 0;
@@ -1073,11 +1083,17 @@ static void update_running(void) {
   int n = sceAppMgrGetRunningAppIdListForShell(ids, 4), changed = 0;
   if (n < 0) n = 0;
   char now[4][16];
+  // only apps on the home screen count (system background processes like NPXS10079 don't)
+  int k = 0;
   for (int i = 0; i < n; i++) {
-    sceClibMemset(now[i], 0, 16);
+    char id[16];
+    sceClibMemset(id, 0, 16);
     SceUID pid = sceAppMgrGetProcessIdByAppIdForShell(ids[i]);
-    if (pid >= 0) sceAppMgrAppParamGetString(pid, 12, now[i], 16);  // 12: title id
+    if (pid < 0 || sceAppMgrAppParamGetString(pid, 12, id, 16) < 0) continue;  // 12: title id
+    for (int j = 0; j < app_count; j++)
+      if (!sceClibStrcmp(apps[j].id, id)) { sceClibMemcpy(now[k++], id, 16); break; }
   }
+  n = k;
   if (n != running_n) changed = 1;
   for (int i = 0; i < n && !changed; i++) if (sceClibStrcmp(now[i], running_id[i])) changed = 1;
   if (!changed) return;
@@ -1421,7 +1437,7 @@ static void on_frame(void *ud) {
   animate();
   update_art();
   if (frames % 30 == 1) update_clock();
-  if (frames % 30 == 15) update_running();
+  if (frames % 30 == 15) { update_running(); hide_status_bar(); }
   if (frames % 120 == 60 && frames > ICON_START_FRAME && !qm_open) check_refresh();
   music_heartbeat = sceKernelGetProcessTimeWide();
   music_want = livearea_pages == 0 && impose_pages == 0 && !lock_open && running_n == 0;
@@ -1683,9 +1699,10 @@ static void *page_open_id(void *plugin, const paf_idparam *id, const void *param
   // opens from its templates (trophies, downloads, battery) still show.
   if (plugin && id && id->hash == 0xFFD7E3F0 && scene && plugin == paf_plugin_find("indicator_plugin") && find_empty_string()) {
     paf_idparam bar_id = idparam(0x3A375CEF);
-    void *bar = paf_widget_find_child(scene, &bar_id, 0);
-    paf_widget_set_show_alpha(bar ? bar : scene, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
-    log_line("status bar: %s hidden\n", bar ? "bar" : "whole page");
+    status_bar = paf_widget_find_child(scene, &bar_id, 0);
+    if (!status_bar) paf_widget_set_show_alpha(scene, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0);
+    hide_status_bar();
+    log_line("status bar: %s hidden\n", status_bar ? "bar" : "whole page");
   }
   if (built == 1 && id) log_line("page open 0x%08X plugin %p\n", id->hash, plugin);
   if (plugin && id && scene && (id->hash == LOCK_PAGE_BG || id->hash == LOCK_PAGE_GROUP) && built == 1 &&
@@ -1734,7 +1751,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.13 loaded\n");
+  log_line("--- mkd-ps5shell 0.13.1 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

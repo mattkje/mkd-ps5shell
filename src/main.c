@@ -989,6 +989,9 @@ static void update_clock(void) {
 static int livearea_pages, impose_pages;
 
 static int ignore_next_ps;
+// An app we started is in front: the shell still receives the buttons pressed in it, so all
+// input is ignored until the PS button brings the home screen back (or the app closes).
+static int app_in_front;
 static void drop_art(void);
 static void set_library(int on);
 static void launch_selected(void) {
@@ -1006,7 +1009,7 @@ static void launch_selected(void) {
     r = sceAppMgrLaunchAppByName2ForShell(a->id, NULL, NULL);
     sceClibSnprintf(uri, sizeof(uri), "by name");
   } else r = sceAppMgrLaunchAppByUri(0x20000, uri);  // 0x20000: start it directly, no LiveArea first
-  if (r >= 0) se(SE_START);
+  if (r >= 0) { se(SE_START); app_in_front = 1; }
   SceRtcTick now;
   if (r >= 0 && sceRtcGetCurrentTick(&now) >= 0) {
     int i = tab_list[selected];
@@ -1087,7 +1090,7 @@ static void save_settings(void) {
 
 static int open_settings(void) {
   int r = sceAppMgrLaunchAppByUri(0x20000, "settings_dlg:");
-  if (r >= 0) { se(SE_START); drop_art(); ignore_next_ps = 1; }
+  if (r >= 0) { se(SE_START); drop_art(); ignore_next_ps = 1; app_in_front = 1; }
   log_line("settings: 0x%08X\n", r);
   return r;
 }
@@ -1774,6 +1777,12 @@ static void on_frame(void *ud) {
   uint32_t seen = pad.buttons;  // the shell does get SCE_CTRL_PSBUTTON
   uint32_t pressed = seen & ~last_buttons;
   last_buttons = seen;
+  if (app_in_front) {
+    // back home: the PS button (also the one that brought us back), or the app closed
+    if ((pressed & SCE_CTRL_PSBUTTON) || running_n == 0) { app_in_front = 0; log_line("home: back in front\n"); }
+    touch_down = 0;
+    return;
+  }
   if (lock_open) {  // on the start screen only the PS button does anything: it unlocks
     lock_frames++;
     // The PS button doesn't show up in sceCtrlPeekBufferPositive while locked (only the power
@@ -2086,7 +2095,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.14 loaded\n");
+  log_line("--- mkd-ps5shell 0.14.1 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

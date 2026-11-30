@@ -497,6 +497,9 @@ static int load_icon(void *tile, const app_t *a, int *rounded) {
 }
 
 // ---------- home screen layout (PS5 home, scaled to 960x544) ----------
+#define TAB_GAMES_X 78.0f         // top bar tabs: centres and width (labels are centred in them)
+#define TAB_MEDIA_X 176.0f
+#define TAB_W 92.0f
 #define GEAR_X 732.0f             // top bar: settings gear left of the battery
 #define GEAR_Y 15.0f
 #define GEAR_S 24.0f
@@ -765,7 +768,7 @@ static void style_buttons(void) {
   if (play_text) { if (play_on) set_color(play_text, 0.05f, 0.06f, 0.10f, 1); else set_color(play_text, 1, 1, 1, 1); }
   if (more_text) { if (more_on) set_color(more_text, 0.05f, 0.06f, 0.10f, 1); else set_color(more_text, 1, 1, 1, 1); }
   // the top bar: a soft pill behind the focused item
-  static const float top_x[3] = { 30 + 40, 115 + 40, GEAR_X + GEAR_S / 2 }, top_w[3] = { 92, 92, 40 };
+  static const float top_x[3] = { TAB_GAMES_X, TAB_MEDIA_X, GEAR_X + GEAR_S / 2 }, top_w[3] = { TAB_W, TAB_W, 40 };
   if (focus == FOCUS_TOP) {
     rr_alpha(&top_hl, 1);
     rr_place(&top_hl, SX(top_x[top_sel]), SY(31), top_w[top_sel], 34, 17);
@@ -829,8 +832,8 @@ static int tile_at(int tx, int ty) {
 static int tab_at(int tx, int ty) {
   float x = tx / 2.0f, y = ty / 2.0f;
   if (y > 50) return -1;
-  if (x >= 25 && x < 105) return TAB_GAMES;
-  if (x >= 105 && x < 190) return TAB_MEDIA;
+  if (x >= TAB_GAMES_X - TAB_W / 2 && x < TAB_GAMES_X + TAB_W / 2) return TAB_GAMES;
+  if (x >= TAB_MEDIA_X - TAB_W / 2 && x < TAB_MEDIA_X + TAB_W / 2) return TAB_MEDIA;
   return -1;
 }
 
@@ -1602,9 +1605,10 @@ static void build_home(void *plugin, void *scene) {
   // top bar: tabs on the left, clock on the right
   rr_make(&top_hl, plugin, scene, 11, 1, 1, 1, 0.18f);
   rr_alpha(&top_hl, 0);
-  tab_text[TAB_GAMES] = make_text(plugin, scene, MKD_ID(0x10), TEXT_SMALL, 30, 16, 120, 30);
+  void *la_tabs = paf_plugin_find("livearea_plugin");  // its centred style, as for the buttons
+  tab_text[TAB_GAMES] = make_text(la_tabs ? la_tabs : plugin, scene, MKD_ID(0x10), la_tabs ? TEXT_BUTTON : TEXT_SMALL, TAB_GAMES_X - TAB_W / 2, 14, TAB_W, 34);
   if (tab_text[TAB_GAMES]) set_text(tab_text[TAB_GAMES], "Games");
-  tab_text[TAB_MEDIA] = make_text(plugin, scene, MKD_ID(0x11), TEXT_SMALL, 115, 16, 120, 30);
+  tab_text[TAB_MEDIA] = make_text(la_tabs ? la_tabs : plugin, scene, MKD_ID(0x11), la_tabs ? TEXT_BUTTON : TEXT_SMALL, TAB_MEDIA_X - TAB_W / 2, 14, TAB_W, 34);
   if (tab_text[TAB_MEDIA]) { set_text(tab_text[TAB_MEDIA], "Media"); set_color(tab_text[TAB_MEDIA], 0.6f, 0.62f, 0.68f, 1.0f); }
   battery_text = make_text(plugin, scene, MKD_ID(0x17), TEXT_SMALL, 775, 16, 90, 30);
   gear_widget = make_plane(plugin, scene, MKD_ID(0x1C));
@@ -1751,7 +1755,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.13.1 loaded\n");
+  log_line("--- mkd-ps5shell 0.13.2 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

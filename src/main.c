@@ -2014,9 +2014,32 @@ static SceUID template_hook = -1, io_shell_hook = -1, io_paf_hook = -1;
 
 // Diagnostics: which templates the shell opens (the power dialog is built from templates), and
 // which app pictures get read (the splash shown while an app starts).
+// The power dialog (hold the power button): power_manage_plugin opens a background template
+// (0x26ED2778, plane 0xD97527FC) and a box of two 340x92 buttons (0xA50912E8: button
+// 0x1F6BE8D9 + image button 0xDE1F6BE8; 0x0EFF7771: button 0x70DE1F6B + the same image button).
+// Restyled in place, so the buttons keep working: a dark see-through background, and rounded
+// pills instead of the Vita's gradient buttons (dark for Cancel, PlayStation blue for Power Off).
+static void *pill_dark, *pill_blue;
+static void restyle_child(void *parent, uint32_t id, void *texture, int log) {
+  paf_idparam p = idparam(id);
+  void *w = paf_widget_find_child(parent, &p, 0);
+  if (log) log_line("power dialog: 0x%08X -> %p\n", id, w);
+  if (!w) return;
+  if (texture) { set_texture(w, texture); set_color(w, 1, 1, 1, 1); }
+  else set_color(w, 0.03f, 0.04f, 0.07f, 0.88f);  // the background
+}
 static int template_open(void *plugin, void *parent, const paf_idparam *id, const void *param) {
   int r = TAI_CONTINUE(int, template_ref, plugin, parent, id, param);
-  if (built == 1 && id && plugin == paf_plugin_find("power_manage_plugin")) log_line("template 0x%08X (power) parent %p -> %d\n", id->hash, parent, r);
+  if (built != 1 || !id || !parent || plugin != paf_plugin_find("power_manage_plugin")) return r;
+  if (id->hash == 0x26ED2778 || id->hash == 0xA50912E8 || id->hash == 0x0EFF7771) {
+    int e = 0;
+    if (!pill_dark) pill_dark = load_surface(pill_dark_png, sizeof(pill_dark_png), &e);
+    if (!pill_blue) pill_blue = load_surface(pill_blue_png, sizeof(pill_blue_png), &e);
+    if (id->hash == 0x26ED2778) restyle_child(parent, 0xD97527FC, 0, 1);
+    if (id->hash == 0xA50912E8) restyle_child(parent, 0x1F6BE8D9, pill_dark, 1);
+    if (id->hash == 0x0EFF7771) restyle_child(parent, 0x70DE1F6B, pill_dark, 1);
+    if (id->hash != 0x26ED2778) restyle_child(parent, 0xDE1F6BE8, pill_blue, 1);
+  }
   return r;
 }
 static int interesting(const char *path) {
@@ -2131,7 +2154,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.14.3 loaded\n");
+  log_line("--- mkd-ps5shell 0.15 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

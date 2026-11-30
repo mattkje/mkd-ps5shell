@@ -144,6 +144,29 @@ out.append(','.join(str(b) for b in lib) + '};')
 person = glyph([(stock_icons.ADD, stock_icons.circle(64, 46, 22)), (stock_icons.ADD, lambda x, y: y <= 118 and stock_icons.ellipse(64, 118, 44, 46)(x, y))])
 out.append(f'static uint8_t person_png[{len(person)}] __attribute__((aligned(16))) = {{')
 out.append(','.join(str(b) for b in person) + '};')
+# button pills for the power dialog (stretched to 340x92 by the button): solid colour, round ends
+def pill(rgb, w=170, h=46):
+    r = h / 2
+    rows = []
+    for y in range(h):
+        row = bytearray()
+        for x in range(w):
+            cover = 0
+            for sy in range(4):
+                for sx in range(4):
+                    px, py = x + (sx + .5) / 4, y + (sy + .5) / 4
+                    cx = min(max(px, r), w - r)
+                    if math.hypot(px - cx, py - r) <= r: cover += 1
+            row += bytes((*rgb, round(cover * 255 / 16)))
+        rows.append(bytes(row))
+    raw = b''.join(b'\0' + r_ for r_ in rows)
+    def chunk(t, b): return struct.pack('>I', len(b)) + t + b + struct.pack('>I', zlib.crc32(t + b))
+    return (b'\x89PNG\r\n\x1a\n' + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 6, 0, 0, 0))
+            + chunk(b'IDAT', zlib.compress(raw, 9)) + chunk(b'IEND', b''))
+for name, rgb in (('pill_dark', (0x30, 0x32, 0x3a)), ('pill_blue', (0x00, 0x6f, 0xcd))):
+    png = pill(rgb)
+    out.append(f'static uint8_t {name}_png[{len(png)}] __attribute__((aligned(16))) = {{')
+    out.append(','.join(str(b) for b in png) + '};')
 out.append('static uint8_t *const mask_png[4] = { ' + ', '.join(f'mask_{n}_png' for n in names) + ' };')
 out.append('static const int mask_png_size[4] = { ' + ', '.join(f'sizeof(mask_{n}_png)' for n in names) + ' };')
 open('src/masks.h', 'w').write('\n'.join(out) + '\n')

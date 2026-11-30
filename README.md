@@ -14,11 +14,11 @@ and falls back to the stock behaviour when it doesn't match.
 
 Taken from the Vita's USB video output (960x544).
 
-![Home: Need for Speed Most Wanted selected, with its key art, last played and trophy card](screenshots/home.png)
+![Home: Need for Speed Most Wanted selected, with its key art, last played and trophy card](screenshots/home-nfs.png)
 
 | Options panel ("..." / Triangle) | Controller focus on the top bar |
 |---|---|
-| ![Options panel](screenshots/options-panel.png) | ![Top bar focus](screenshots/top-bar-focus.png) |
+| ![Options panel](screenshots/options-panel-nfs.png) | ![Top bar focus](screenshots/top-bar-focus-nfs.png) |
 
 ## Build and install
 

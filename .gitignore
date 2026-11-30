@@ -1,0 +1,13 @@
+# generated
+build/
+probe/*.elf
+probe/*.velf
+probe/*.suprx
+stubs/gen/
+stubs/*.a
+stubs/ScePaf.yml
+# per-Vita data and downloads (game art is copyrighted, only for this Vita)
+assets/
+backups/
+refs/
+__pycache__/

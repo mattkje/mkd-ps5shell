@@ -496,6 +496,42 @@ static int round_texture_r(void *surface, float radius) {
 // Our own pictures win: ux0:data/mkd-ps5shell/icons/<titleid>.png (128x128, 8-bit paletted,
 // made by tools/assets.py on the PC) before the shell's icon.
 #define ASSET_DIR "ux0:data/mkd-ps5shell"
+// Recolours a texture of a shell plugin's own resources in place (it's shared by every widget
+// that uses it), for things whose widgets we can't reach: the power dialog's buttons, the
+// spinner. Works on paletted textures (the palette) and 32-bit ones (the pixels).
+#define RECOLOR_DARK 0   // grey ramp, PS5 dark buttons
+#define RECOLOR_BLUE 1   // PlayStation blue ramp
+#define RECOLOR_WHITE 2  // white, keeping the shape (alpha)
+static uint32_t recolor_px(uint32_t c, int mode) {  // ABGR in memory: A<<24 | B<<16 | G<<8 | R
+  uint32_t a = c >> 24, r = c & 0xFF, g = (c >> 8) & 0xFF, b = (c >> 16) & 0xFF;
+  uint32_t l = (r * 77 + g * 151 + b * 28) >> 8;
+  if (mode == RECOLOR_WHITE) r = g = b = 255;
+  else if (mode == RECOLOR_DARK) { r = g = 36 + l * 30 / 255; b = r + 6; }
+  else { r = l * 10 / 255; g = 60 + l * 80 / 255; b = 150 + l * 90 / 255; }
+  return a << 24 | b << 16 | g << 8 | r;
+}
+static void recolor_texture(void *plugin, uint32_t tex_id, int mode, const char *what) {
+  void *surface = 0;
+  paf_idparam id = idparam(tex_id);
+  if (plugin) paf_plugin_get_texture(&surface, plugin, &id);
+  if (!surface) { log_line("recolor %s: texture 0x%08X not found\n", what, tex_id); return; }
+  const SceGxmTexture *tex = paf_surface_raw_texture(surface);
+  uint32_t fmt = tex ? sceGxmTextureGetFormat(tex) : 0, base = fmt & 0x9F000000;
+  int w = tex ? sceGxmTextureGetWidth(tex) : 0, h = tex ? sceGxmTextureGetHeight(tex) : 0;
+  int done = 0;
+  if (tex && (base == SCE_GXM_TEXTURE_BASE_FORMAT_P8 || base == SCE_GXM_TEXTURE_BASE_FORMAT_P4)) {
+    uint32_t *pal = sceGxmTextureGetPalette(tex);
+    int n = base == SCE_GXM_TEXTURE_BASE_FORMAT_P8 ? 256 : 16;
+    if (pal) { for (int i = 0; i < n; i++) pal[i] = recolor_px(pal[i], mode); done = 1; }
+  } else if (tex && base == SCE_GXM_TEXTURE_BASE_FORMAT_U8U8U8U8) {
+    uint32_t *px = sceGxmTextureGetData(tex);
+    int stride = sceGxmTextureGetType(tex) == SCE_GXM_TEXTURE_LINEAR_STRIDED ? (int)sceGxmTextureGetStride(tex) / 4 : w;
+    if (px) { for (int y = 0; y < h; y++) for (int x = 0; x < w; x++) px[y * stride + x] = recolor_px(px[y * stride + x], mode); done = 1; }
+  }
+  log_line("recolor %s: 0x%08X format 0x%08X %dx%d -> %s\n", what, tex_id, fmt, w, h, done ? "done" : "not a format we change");
+  paf_surface_release(surface);
+}
+
 static int load_icon(void *tile, const app_t *a, int *rounded) {
   if (a->library) {
     int err = 0;
@@ -1924,6 +1960,10 @@ static void build_home(void *plugin, void *scene) {
   if (art_dim) { set_size(art_dim, 960.0f, 544.0f); set_pos(art_dim, 0, 0); set_color(art_dim, 0, 0, 0, 0.3f); paf_widget_set_show_alpha(art_dim, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
 
 
+  // dated system looks we can only reach through their textures
+  recolor_texture(paf_plugin_find("power_manage_plugin"), 0x74319925, RECOLOR_DARK, "power dialog button");
+  recolor_texture(paf_plugin_find("power_manage_plugin"), 0x3D132ED4, RECOLOR_BLUE, "power off button");
+  recolor_texture(plugin, 0x754463D1, RECOLOR_WHITE, "spinner");
   load_settings();
   load_apps();
   icon_pool = paf_default_surface_pool();
@@ -2067,7 +2107,7 @@ static int template_open(void *plugin, void *parent, const paf_idparam *id, cons
     if (!pill_blue) pill_blue = load_surface(pill_blue_png, sizeof(pill_blue_png), &e);
     if (id->hash == 0x26ED2778) { pd_bg_parent = parent; pd_bg_done = 0; }   // group > plane
     else { pd_btn_parent = parent; pd_btn_id = id->hash == 0xA50912E8 ? 0x1F6BE8D9 : 0x70DE1F6B; pd_btn_done = pd_img_done = 0; }  // box > buttons
-    pd_tries = 60;
+    pd_tries = 0;  // (widget lookup doesn't find the dialog's widgets: textures are recoloured instead)
     log_line("power dialog: template 0x%08X opened, parent %p\n", id->hash, parent);
   }
   return r;
@@ -2184,7 +2224,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.15.2 loaded\n");
+  log_line("--- mkd-ps5shell 0.16 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);

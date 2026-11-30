@@ -991,7 +991,7 @@ static int livearea_pages, impose_pages;
 static int ignore_next_ps;
 // An app we started is in front: the shell still receives the buttons pressed in it, so all
 // input is ignored until the PS button brings the home screen back (or the app closes).
-static int app_in_front;
+static int app_in_front, app_front_frames;
 static void drop_art(void);
 static void set_library(int on);
 static void launch_selected(void) {
@@ -1009,7 +1009,7 @@ static void launch_selected(void) {
     r = sceAppMgrLaunchAppByName2ForShell(a->id, NULL, NULL);
     sceClibSnprintf(uri, sizeof(uri), "by name");
   } else r = sceAppMgrLaunchAppByUri(0x20000, uri);  // 0x20000: start it directly, no LiveArea first
-  if (r >= 0) { se(SE_START); app_in_front = 1; }
+  if (r >= 0) { se(SE_START); app_in_front = 1; app_front_frames = 0; }
   SceRtcTick now;
   if (r >= 0 && sceRtcGetCurrentTick(&now) >= 0) {
     int i = tab_list[selected];
@@ -1090,7 +1090,7 @@ static void save_settings(void) {
 
 static int open_settings(void) {
   int r = sceAppMgrLaunchAppByUri(0x20000, "settings_dlg:");
-  if (r >= 0) { se(SE_START); drop_art(); ignore_next_ps = 1; app_in_front = 1; }
+  if (r >= 0) { se(SE_START); drop_art(); ignore_next_ps = 1; app_in_front = 1; app_front_frames = 0; }
   log_line("settings: 0x%08X\n", r);
   return r;
 }
@@ -1779,7 +1779,9 @@ static void on_frame(void *ud) {
   last_buttons = seen;
   if (app_in_front) {
     // back home: the PS button (also the one that brought us back), or the app closed
-    if ((pressed & SCE_CTRL_PSBUTTON) || running_n == 0) { app_in_front = 0; log_line("home: back in front\n"); }
+    // (the running list lags behind a launch: give the app 2 s to show up in it)
+    app_front_frames++;
+    if ((pressed & SCE_CTRL_PSBUTTON) || (running_n == 0 && app_front_frames > 120)) { app_in_front = 0; log_line("home: back in front\n"); }
     touch_down = 0;
     return;
   }

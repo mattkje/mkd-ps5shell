@@ -1960,10 +1960,9 @@ static void build_home(void *plugin, void *scene) {
   if (art_dim) { set_size(art_dim, 960.0f, 544.0f); set_pos(art_dim, 0, 0); set_color(art_dim, 0, 0, 0, 0.3f); paf_widget_set_show_alpha(art_dim, 0.0f, 0, ANIM_SHOW_ALPHA, 0, 0.0f, 0); }
 
 
-  // dated system looks we can only reach through their textures
-  recolor_texture(paf_plugin_find("power_manage_plugin"), 0x74319925, RECOLOR_DARK, "power dialog button");
-  recolor_texture(paf_plugin_find("power_manage_plugin"), 0x3D132ED4, RECOLOR_BLUE, "power off button");
-  recolor_texture(plugin, 0x754463D1, RECOLOR_WHITE, "spinner");
+  // (recolouring the power dialog's / spinner's textures through Plugin::GetTexture changes only a
+  // fresh copy, not what their widgets draw: recolor_texture() kept for later, not called)
+  (void)recolor_texture;
   load_settings();
   load_apps();
   icon_pool = paf_default_surface_pool();
@@ -2224,7 +2223,7 @@ static int hook_when_ready(SceSize args, void *argp) {
 
 int _start(SceSize args, void *argp) __attribute__((weak, alias("module_start")));
 int module_start(SceSize args, void *argp) {
-  log_line("--- mkd-ps5shell 0.16 loaded\n");
+  log_line("--- mkd-ps5shell 0.16.1 loaded\n");
   skip_home = guard_tripped();
   if (skip_home) log_line("crash guard is set: home screen changes disabled this boot\n");
   SceUID t = sceKernelCreateThread("mkd_ps5shell_hook", hook_when_ready, 0x10000100, 0x1000, 0, 0, NULL);
